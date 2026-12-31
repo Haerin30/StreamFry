@@ -5,8 +5,9 @@ use crate::config::{
 };
 use crate::d2d_theme::{
     rect_f, D2dRenderer, C_AMBER, C_AMBER_BG, C_BG, C_BORDER, C_BORDER_STRONG, C_CARD,
-    C_CARD_INNER, C_ELEVATED, C_GREEN, C_GREEN_BG, C_HOVER, C_RED, C_RED_BG, C_SIDEBAR, C_TEXT,
-    C_TEXT_MUTED, C_TEXT_SEC, C_WHITE_BTN, C_WHITE_BTN_FG,
+    C_CARD_INNER, C_ELEVATED, C_GREEN, C_GREEN_BG, C_HOVER, C_PRESSED, C_RED, C_RED_BG,
+    C_RED_HOVER, C_SCRIM_PILL, C_SIDEBAR, C_TEXT, C_TEXT_DISABLED, C_TEXT_MUTED, C_TEXT_SEC,
+    C_WHITE_BTN, C_WHITE_BTN_FG, C_WHITE_HOVER, C_WHITE_PRESS,
 };
 use crate::hardware::{list_capturable_windows, HardwareInfo, WindowInfo};
 use crate::preview::{PreviewParams, PreviewSurface};
@@ -18,6 +19,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -36,7 +38,9 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_F10, VK_F9,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F10, VK_F9, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -48,20 +52,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
     RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO,
-    IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
-    WS_SYSMENU, WS_VISIBLE,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
 
 const CF_UNICODETEXT: u32 = 13;
 
-// Clean, airy desktop proportions
+// 8px-rhythm balanced desktop canvas
 const CLIENT_W: f32 = 1040.0;
-const CLIENT_H: f32 = 660.0;
-const SIDEBAR_W: f32 = 196.0;
+const CLIENT_H: f32 = 664.0;
+const SIDEBAR_W: f32 = 192.0;
 
 // Tray menu IDs
 const ID_TRAY_SHOW: usize = 501;
@@ -77,6 +81,7 @@ const PREVIEW_INTERVAL_MS: u32 = 90;
 const HOTKEY_LIVE: i32 = 1;
 const HOTKEY_MIC: i32 = 2;
 const SIZE_MINIMIZED: usize = 1;
+const MAX_VISIBLE_DROPDOWN_ROWS: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -91,6 +96,12 @@ enum DragTarget {
     None,
     GameSlider,
     MicSlider,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextField {
+    StreamKey,
+    IngestUrl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +144,7 @@ enum Action {
     PasteKey,
     ToggleShowKey,
     ClearKey,
+    FocusField(TextField),
     PasteUrl,
     ResetUrl,
     ToggleBeep,
@@ -142,7 +154,9 @@ enum Action {
 
 struct HitItem {
     rc: D2D_RECT_F,
+    radius: f32,
     action: Action,
+    focusable: bool,
 }
 
 struct OpenMenuSpec {
@@ -150,6 +164,12 @@ struct OpenMenuSpec {
     anchor: D2D_RECT_F,
     items: Vec<String>,
     selected: usize,
+}
+
+struct ToastMsg {
+    text: String,
+    is_error: bool,
+    expires: Instant,
 }
 
 #[derive(Default)]
@@ -197,7 +217,7 @@ impl Deferred {
                                 app.config.image_overlay_enabled = true;
                                 let _ = app.config.save();
                                 app.update_preview_frame();
-                                app.toast("PNG overlay loaded");
+                                app.notify("PNG overlay loaded", false);
                             }
                         }
                     });
@@ -232,6 +252,9 @@ struct App {
     icon_test: HICON,
     tab: NavTab,
     open_dropdown: Option<DropdownId>,
+    dropdown_scroll: usize,
+    dropdown_kbd_idx: usize,
+    dropdown_item_count: usize,
     pending_menu: Option<OpenMenuSpec>,
     config: AppConfig,
     hardware: HardwareInfo,
@@ -243,11 +266,17 @@ struct App {
     telemetry: StreamTelemetry,
     hits: Vec<HitItem>,
     hover: Option<Action>,
+    pressed: Option<Action>,
+    focused: Option<Action>,
     drag: DragTarget,
     game_slider_rc: D2D_RECT_F,
     mic_slider_rc: D2D_RECT_F,
     key_visible: bool,
-    status_note: String,
+    active_field: Option<TextField>,
+    key_buf: String,
+    url_buf: String,
+    caret_tick: u32,
+    toast: Option<ToastMsg>,
     in_tray: bool,
     tray_added: bool,
     last_tray_state: u8,
@@ -270,8 +299,33 @@ thread_local! {
 }
 
 impl App {
-    fn toast(&mut self, msg: impl Into<String>) {
-        self.status_note = msg.into();
+    fn notify(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastMsg {
+            text: msg.into(),
+            is_error,
+            expires: Instant::now() + Duration::from_millis(2800),
+        });
+    }
+
+    fn sync_text_buffers(&mut self) {
+        let p = self.config.platform;
+        self.key_buf = self.config.get_stream_key(p);
+        self.url_buf = self.config.ingest_url(p);
+    }
+
+    fn commit_active_field(&mut self) {
+        let p = self.config.platform;
+        match self.active_field {
+            Some(TextField::StreamKey) => {
+                self.config.set_stream_key(p, &self.key_buf);
+                let _ = self.config.save();
+            }
+            Some(TextField::IngestUrl) => {
+                self.config.set_ingest_url(p, self.url_buf.clone());
+                let _ = self.config.save();
+            }
+            None => {}
+        }
     }
 
     fn push_audio_atomics(&self) {
@@ -374,6 +428,7 @@ impl App {
         }
         let _ = self.config.save();
         self.update_preview_frame();
+        self.notify(format!("Scene: {}", scene.label()), false);
     }
 
     fn toggle_live(&mut self, from_hotkey: bool, out: &mut Deferred) {
@@ -382,6 +437,7 @@ impl App {
             if from_hotkey && self.config.beep_on_hotkey {
                 play_beep(440, 90);
             }
+            self.notify("Stream stopped", false);
             self.refresh_telemetry(out);
             return;
         }
@@ -399,11 +455,11 @@ impl App {
                 }
                 self.tab = NavTab::Settings;
                 self.open_dropdown = None;
-                self.toast(msg.clone());
+                self.notify(msg.clone(), true);
                 out.repaint = true;
                 if !self.in_tray {
                     out.error_popup = Some(format!(
-                        "{msg}\n\nCopy your Stream Key from {}, then click 'Paste Key' in Settings.",
+                        "{msg}\n\nCopy your Stream Key from {}, then click 'Paste Key' or press Ctrl+V.",
                         self.config.platform.label()
                     ));
                 }
@@ -433,12 +489,14 @@ impl App {
         if from_hotkey && self.config.beep_on_hotkey {
             play_beep(880, 80);
         }
+        self.notify("Connecting to stream...", false);
         self.refresh_telemetry(out);
     }
 
     fn toggle_rec(&mut self, out: &mut Deferred) {
         if self.engine.is_active() {
             self.engine.stop();
+            self.notify("Saved Videos\\StreamFry_Test.mp4", false);
             self.refresh_telemetry(out);
             return;
         }
@@ -463,6 +521,7 @@ impl App {
             out.error_popup = Some(e);
             return;
         }
+        self.notify("Recording local test clip...", false);
         self.refresh_telemetry(out);
     }
 
@@ -473,11 +532,25 @@ impl App {
         if from_hotkey && self.config.beep_on_hotkey {
             play_beep(if self.config.mic_enabled { 740 } else { 360 }, 65);
         }
+        self.notify(
+            if self.config.mic_enabled {
+                "Microphone unmuted"
+            } else {
+                "Microphone muted"
+            },
+            false,
+        );
         out.repaint = true;
     }
 
     fn refresh_telemetry(&mut self, out: &mut Deferred) {
         self.telemetry = self.engine.snapshot();
+        self.caret_tick = self.caret_tick.wrapping_add(1);
+        if let Some(ref t) = self.toast {
+            if Instant::now() >= t.expires {
+                self.toast = None;
+            }
+        }
         if self.tray_added {
             let (code, prefix) = match &self.telemetry.state {
                 StreamState::Live => (1u8, "LIVE"),
@@ -514,6 +587,28 @@ impl App {
         if !self.in_tray {
             out.repaint = true;
         }
+    }
+
+    fn adjust_volume(&mut self, is_game: bool, delta: i32) {
+        let cur = if is_game {
+            self.config.game_volume_pct
+        } else {
+            self.config.mic_volume_pct
+        };
+        let next = (cur as i32 + delta).clamp(0, 200) as u32;
+        if is_game {
+            self.config.game_volume_pct = next;
+            if next > 0 {
+                self.config.game_audio_enabled = true;
+            }
+        } else {
+            self.config.mic_volume_pct = next;
+            if next > 0 {
+                self.config.mic_enabled = true;
+            }
+        }
+        self.push_audio_atomics();
+        let _ = self.config.save();
     }
 
     fn update_slider_from_dip_x(&mut self, x: f32) {
@@ -557,8 +652,40 @@ impl App {
         None
     }
 
-    fn push_hit(&mut self, rc: D2D_RECT_F, action: Action) {
-        self.hits.push(HitItem { rc, action });
+    fn push_hit(&mut self, rc: D2D_RECT_F, radius: f32, action: Action) {
+        self.hits.push(HitItem {
+            rc,
+            radius,
+            action,
+            focusable: true,
+        });
+    }
+
+    fn cycle_focus(&mut self, reverse: bool) {
+        let focusable: Vec<Action> = self
+            .hits
+            .iter()
+            .filter(|h| h.focusable && !matches!(h.action, Action::PickDropdown(_, _)))
+            .map(|h| h.action)
+            .collect();
+        if focusable.is_empty() {
+            return;
+        }
+        let next = match self.focused.and_then(|f| focusable.iter().position(|&a| a == f)) {
+            Some(idx) => {
+                if reverse {
+                    if idx == 0 {
+                        focusable.len() - 1
+                    } else {
+                        idx - 1
+                    }
+                } else {
+                    (idx + 1) % focusable.len()
+                }
+            }
+            None => 0,
+        };
+        self.focused = Some(focusable[next]);
     }
 
     fn register_dropdown(
@@ -568,22 +695,26 @@ impl App {
         rc: D2D_RECT_F,
         items: Vec<String>,
         selected: usize,
+        disabled: bool,
     ) {
-        let is_open = self.open_dropdown == Some(id);
-        let hovered = self.hover == Some(Action::ToggleDropdown(id));
+        let is_open = !disabled && self.open_dropdown == Some(id);
+        let hovered = !disabled && self.hover == Some(Action::ToggleDropdown(id));
         let label = items
             .get(selected)
             .cloned()
             .unwrap_or_else(|| "Select...".into());
-        d.dropdown_trigger(rc, &label, is_open, hovered);
-        self.push_hit(rc, Action::ToggleDropdown(id));
-        if is_open {
-            self.pending_menu = Some(OpenMenuSpec {
-                id,
-                anchor: rc,
-                items,
-                selected,
-            });
+        d.dropdown_trigger(rc, &label, is_open, hovered, disabled);
+        if !disabled {
+            self.push_hit(rc, 8.0, Action::ToggleDropdown(id));
+            if is_open {
+                self.dropdown_item_count = items.len();
+                self.pending_menu = Some(OpenMenuSpec {
+                    id,
+                    anchor: rc,
+                    items,
+                    selected,
+                });
+            }
         }
     }
 }
@@ -697,7 +828,7 @@ unsafe extern "system" fn wnd_proc(
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut repaint = false;
-            let mut hand = false;
+            let mut cursor_kind: u8 = 0; // 0=arrow, 1=hand, 2=ibeam
 
             APP.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
@@ -706,10 +837,14 @@ unsafe extern "system" fn wnd_proc(
                         if app.drag != DragTarget::None {
                             app.update_slider_from_dip_x(dx);
                             repaint = true;
-                            hand = true;
+                            cursor_kind = 1;
                         } else {
                             let h = app.hit_test(dx, dy);
-                            hand = h.is_some();
+                            cursor_kind = match h {
+                                Some(Action::FocusField(_)) => 2,
+                                Some(_) => 1,
+                                None => 0,
+                            };
                             if app.hover != h {
                                 app.hover = h;
                                 repaint = true;
@@ -719,12 +854,236 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
 
-            if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+            let cur_id = match cursor_kind {
+                2 => IDC_IBEAM,
+                1 => IDC_HAND,
+                _ => IDC_ARROW,
+            };
+            if let Ok(cur) = LoadCursorW(None, cur_id) {
                 let _ = SetCursor(cur);
             }
             if repaint {
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let step = if delta > 0 { 1i32 } else { -1i32 };
+            let mut repaint = false;
+
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if app.open_dropdown.is_some()
+                            && app.dropdown_item_count > MAX_VISIBLE_DROPDOWN_ROWS
+                        {
+                            let max_scroll =
+                                app.dropdown_item_count.saturating_sub(MAX_VISIBLE_DROPDOWN_ROWS);
+                            if step < 0 {
+                                app.dropdown_scroll = (app.dropdown_scroll + 1).min(max_scroll);
+                            } else {
+                                app.dropdown_scroll = app.dropdown_scroll.saturating_sub(1);
+                            }
+                            repaint = true;
+                        } else if app.hover == Some(Action::GameSlider) {
+                            app.adjust_volume(true, step * 5);
+                            repaint = true;
+                        } else if app.hover == Some(Action::MicSlider) {
+                            app.adjust_volume(false, step * 5);
+                            repaint = true;
+                        }
+                    }
+                }
+            });
+
+            if repaint {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let ch_u32 = wparam.0 as u32;
+            let mut repaint = false;
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if let Some(field) = app.active_field {
+                            if let Some(ch) = char::from_u32(ch_u32) {
+                                // Ignore control chars & whitespace inside keys/URLs
+                                if !ch.is_control() && !ch.is_whitespace() {
+                                    match field {
+                                        TextField::StreamKey => {
+                                            if app.key_buf.len() < 256 {
+                                                app.key_buf.push(ch);
+                                                let p = app.config.platform;
+                                                app.config.set_stream_key(p, &app.key_buf);
+                                                let _ = app.config.save();
+                                            }
+                                        }
+                                        TextField::IngestUrl => {
+                                            if app.url_buf.len() < 512 {
+                                                app.url_buf.push(ch);
+                                                let p = app.config.platform;
+                                                app.config.set_ingest_url(p, app.url_buf.clone());
+                                                let _ = app.config.save();
+                                            }
+                                        }
+                                    }
+                                    app.caret_tick = 0;
+                                    repaint = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            if repaint {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let mut out = Deferred::default();
+
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        // Active text input handling first
+                        if let Some(field) = app.active_field {
+                            if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                                app.commit_active_field();
+                                app.active_field = None;
+                                app.notify(
+                                    match field {
+                                        TextField::StreamKey => "Stream key saved",
+                                        TextField::IngestUrl => "Server URL saved",
+                                    },
+                                    false,
+                                );
+                                out.repaint = true;
+                            } else if vk == VK_BACK.0 || vk == VK_DELETE.0 {
+                                match field {
+                                    TextField::StreamKey => {
+                                        if ctrl {
+                                            app.key_buf.clear();
+                                        } else {
+                                            app.key_buf.pop();
+                                        }
+                                        let p = app.config.platform;
+                                        app.config.set_stream_key(p, &app.key_buf);
+                                        let _ = app.config.save();
+                                    }
+                                    TextField::IngestUrl => {
+                                        if ctrl {
+                                            app.url_buf.clear();
+                                        } else {
+                                            app.url_buf.pop();
+                                        }
+                                        let p = app.config.platform;
+                                        app.config.set_ingest_url(p, app.url_buf.clone());
+                                        let _ = app.config.save();
+                                    }
+                                }
+                                app.caret_tick = 0;
+                                out.repaint = true;
+                            } else if ctrl && (vk == b'V' as u16) {
+                                let mut dummy = false;
+                                let paste_act = match field {
+                                    TextField::StreamKey => Action::PasteKey,
+                                    TextField::IngestUrl => Action::PasteUrl,
+                                };
+                                handle_action(hwnd, app, paste_act, 0.0, &mut out, &mut dummy);
+                            } else if vk == VK_TAB.0 {
+                                app.commit_active_field();
+                                app.active_field = None;
+                                app.cycle_focus(shift);
+                                out.repaint = true;
+                            }
+                            return;
+                        }
+
+                        if vk == VK_ESCAPE.0 {
+                            if app.open_dropdown.is_some() {
+                                app.open_dropdown = None;
+                                out.repaint = true;
+                            } else if app.focused.is_some() {
+                                app.focused = None;
+                                out.repaint = true;
+                            }
+                        } else if ctrl && (vk == b'V' as u16) && app.tab == NavTab::Settings {
+                            let mut dummy = false;
+                            handle_action(hwnd, app, Action::PasteKey, 0.0, &mut out, &mut dummy);
+                        } else if vk == VK_TAB.0 {
+                            app.open_dropdown = None;
+                            app.cycle_focus(shift);
+                            out.repaint = true;
+                        } else if let Some(dd_id) = app.open_dropdown {
+                            if vk == VK_DOWN.0 && app.dropdown_item_count > 0 {
+                                app.dropdown_kbd_idx =
+                                    (app.dropdown_kbd_idx + 1) % app.dropdown_item_count;
+                                if app.dropdown_kbd_idx
+                                    >= app.dropdown_scroll + MAX_VISIBLE_DROPDOWN_ROWS
+                                {
+                                    app.dropdown_scroll = app
+                                        .dropdown_kbd_idx
+                                        .saturating_sub(MAX_VISIBLE_DROPDOWN_ROWS - 1);
+                                } else if app.dropdown_kbd_idx < app.dropdown_scroll {
+                                    app.dropdown_scroll = app.dropdown_kbd_idx;
+                                }
+                                out.repaint = true;
+                            } else if vk == VK_UP.0 && app.dropdown_item_count > 0 {
+                                app.dropdown_kbd_idx = if app.dropdown_kbd_idx == 0 {
+                                    app.dropdown_item_count - 1
+                                } else {
+                                    app.dropdown_kbd_idx - 1
+                                };
+                                if app.dropdown_kbd_idx < app.dropdown_scroll {
+                                    app.dropdown_scroll = app.dropdown_kbd_idx;
+                                } else if app.dropdown_kbd_idx
+                                    >= app.dropdown_scroll + MAX_VISIBLE_DROPDOWN_ROWS
+                                {
+                                    app.dropdown_scroll = app
+                                        .dropdown_kbd_idx
+                                        .saturating_sub(MAX_VISIBLE_DROPDOWN_ROWS - 1);
+                                }
+                                out.repaint = true;
+                            } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                                let idx = app.dropdown_kbd_idx;
+                                let mut dummy = false;
+                                handle_action(
+                                    hwnd,
+                                    app,
+                                    Action::PickDropdown(dd_id, idx),
+                                    0.0,
+                                    &mut out,
+                                    &mut dummy,
+                                );
+                            }
+                        } else if let Some(f_act) = app.focused {
+                            if (vk == VK_LEFT.0 || vk == VK_DOWN.0)
+                                && matches!(f_act, Action::GameSlider | Action::MicSlider)
+                            {
+                                app.adjust_volume(f_act == Action::GameSlider, -5);
+                                out.repaint = true;
+                            } else if (vk == VK_RIGHT.0 || vk == VK_UP.0)
+                                && matches!(f_act, Action::GameSlider | Action::MicSlider)
+                            {
+                                app.adjust_volume(f_act == Action::GameSlider, 5);
+                                out.repaint = true;
+                            } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                                let mut dummy = false;
+                                handle_action(hwnd, app, f_act, 0.0, &mut out, &mut dummy);
+                            }
+                        }
+                    }
+                }
+            });
+
+            out.apply(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -737,12 +1096,24 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
                         let (dx, dy) = app.px_to_dip(px, py);
+                        app.focused = None;
                         if let Some(act) = app.hit_test(dx, dy) {
+                            if !matches!(act, Action::FocusField(_)) && app.active_field.is_some() {
+                                app.commit_active_field();
+                                app.active_field = None;
+                            }
+                            app.pressed = Some(act);
                             handle_action(hwnd, app, act, dx, &mut out, &mut start_drag);
-                        } else if app.open_dropdown.is_some() {
-                            // Clicking outside closes any open dropdown
-                            app.open_dropdown = None;
-                            out.repaint = true;
+                        } else {
+                            if app.active_field.is_some() {
+                                app.commit_active_field();
+                                app.active_field = None;
+                                out.repaint = true;
+                            }
+                            if app.open_dropdown.is_some() {
+                                app.open_dropdown = None;
+                                out.repaint = true;
+                            }
                         }
                     }
                 }
@@ -756,9 +1127,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             let mut end_drag = false;
+            let mut repaint = false;
             APP.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
+                        if app.pressed.take().is_some() {
+                            repaint = true;
+                        }
                         if app.drag != DragTarget::None {
                             app.drag = DragTarget::None;
                             let _ = app.config.save();
@@ -769,6 +1144,9 @@ unsafe extern "system" fn wnd_proc(
             });
             if end_drag {
                 let _ = ReleaseCapture();
+            }
+            if repaint {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1025,6 +1403,8 @@ unsafe fn init_app(hwnd: HWND) {
         let _ = SetTimer(hwnd, TIMER_PREVIEW, PREVIEW_INTERVAL_MS, None);
     }
 
+    let init_key = config.get_stream_key(config.platform);
+    let init_url = config.ingest_url(config.platform);
     let app = App {
         dpi,
         d2d,
@@ -1034,6 +1414,9 @@ unsafe fn init_app(hwnd: HWND) {
         icon_test,
         tab: NavTab::Studio,
         open_dropdown: None,
+        dropdown_scroll: 0,
+        dropdown_kbd_idx: 0,
+        dropdown_item_count: 0,
         pending_menu: None,
         config,
         hardware,
@@ -1045,11 +1428,17 @@ unsafe fn init_app(hwnd: HWND) {
         telemetry: StreamTelemetry::default(),
         hits: Vec::with_capacity(64),
         hover: None,
+        pressed: None,
+        focused: None,
         drag: DragTarget::None,
         game_slider_rc: rect_f(0.0, 0.0, 0.0, 0.0),
         mic_slider_rc: rect_f(0.0, 0.0, 0.0, 0.0),
         key_visible: false,
-        status_note: String::new(),
+        active_field: None,
+        key_buf: init_key,
+        url_buf: init_url,
+        caret_tick: 0,
+        toast: None,
         in_tray: false,
         tray_added,
         last_tray_state: 0,
@@ -1067,7 +1456,6 @@ fn handle_action(
     out: &mut Deferred,
     start_drag: &mut bool,
 ) {
-    // Close dropdown unless clicking its trigger or picking an option
     if !matches!(act, Action::ToggleDropdown(_) | Action::PickDropdown(_, _)) {
         app.open_dropdown = None;
     }
@@ -1080,6 +1468,8 @@ fn handle_action(
                 if id == DropdownId::CaptureTarget && app.config.capture_mode == CaptureMode::Window {
                     app.windows = list_capturable_windows(hwnd);
                 }
+                app.dropdown_scroll = 0;
+                app.dropdown_kbd_idx = 0;
                 app.open_dropdown = Some(id);
             }
             out.repaint = true;
@@ -1137,6 +1527,7 @@ fn handle_action(
                 }
                 DropdownId::Platform => {
                     app.config.platform = Platform::from_index(idx);
+                    app.sync_text_buffers();
                 }
                 DropdownId::Quality => {
                     app.config.quality = QualityPreset::from_index(idx);
@@ -1153,9 +1544,14 @@ fn handle_action(
             out.repaint = true;
         }
         Action::Nav(tab) => {
+            app.commit_active_field();
+            app.active_field = None;
             app.tab = tab;
+            app.focused = None;
             if tab == NavTab::Sources {
                 app.windows = list_capturable_windows(hwnd);
+            } else if tab == NavTab::Settings {
+                app.sync_text_buffers();
             } else if tab == NavTab::Studio && app.config.preview_enabled {
                 app.update_preview_frame();
             }
@@ -1204,7 +1600,7 @@ fn handle_action(
         }
         Action::RefreshWindows => {
             app.windows = list_capturable_windows(hwnd);
-            app.toast("Refreshed open windows");
+            app.notify(format!("Found {} open windows", app.windows.len()), false);
             out.repaint = true;
         }
         Action::ToggleWebcam => {
@@ -1229,6 +1625,7 @@ fn handle_action(
             app.config.image_overlay_enabled = false;
             let _ = app.config.save();
             app.update_preview_frame();
+            app.notify("PNG overlay cleared", false);
             out.repaint = true;
         }
         Action::GameSlider => {
@@ -1256,15 +1653,26 @@ fn handle_action(
             let _ = app.config.save();
             out.repaint = true;
         }
+        Action::FocusField(field) => {
+            app.sync_text_buffers();
+            app.active_field = Some(field);
+            app.caret_tick = 0;
+            out.repaint = true;
+        }
         Action::PasteKey => {
             if let Some(clip) = read_clipboard_text(hwnd) {
                 let trimmed = clip.trim();
                 if !trimmed.is_empty() {
                     let p = app.config.platform;
+                    app.key_buf = trimmed.to_string();
                     app.config.set_stream_key(p, trimmed);
                     let _ = app.config.save();
-                    app.toast("Stream key saved");
+                    app.notify("Stream key saved", false);
+                } else {
+                    app.notify("Clipboard is empty", true);
                 }
+            } else {
+                app.notify("Nothing on clipboard", true);
             }
             out.repaint = true;
         }
@@ -1274,9 +1682,10 @@ fn handle_action(
         }
         Action::ClearKey => {
             let p = app.config.platform;
+            app.key_buf.clear();
             app.config.set_stream_key(p, "");
             let _ = app.config.save();
-            app.toast("Stream key cleared");
+            app.notify("Stream key cleared", false);
             out.repaint = true;
         }
         Action::PasteUrl => {
@@ -1284,20 +1693,23 @@ fn handle_action(
                 let trimmed = clip.trim();
                 if trimmed.starts_with("rtmp://") || trimmed.starts_with("rtmps://") {
                     let p = app.config.platform;
+                    app.url_buf = trimmed.to_string();
                     app.config.set_ingest_url(p, trimmed.to_string());
                     let _ = app.config.save();
-                    app.toast("Server URL updated");
+                    app.notify("Server URL saved", false);
                 } else {
-                    app.toast("URL must start with rtmp:// or rtmps://");
+                    app.notify("URL must start with rtmp:// or rtmps://", true);
                 }
             }
             out.repaint = true;
         }
         Action::ResetUrl => {
             let p = app.config.platform;
-            app.config
-                .set_ingest_url(p, p.default_ingest_url().to_string());
+            let def = p.default_ingest_url().to_string();
+            app.url_buf = def.clone();
+            app.config.set_ingest_url(p, def);
             let _ = app.config.save();
+            app.notify("Server URL reset", false);
             out.repaint = true;
         }
         Action::ToggleBeep => {
@@ -1351,9 +1763,21 @@ unsafe fn paint_d2d(hwnd: HWND) {
             NavTab::Settings => draw_settings_page(app, d),
         }
 
-        // Render open dropdown popover LAST so it floats crisply on top of all cards
+        // Crisp 2px WCAG 2.2 focus ring for keyboard navigation
+        if let Some(f_act) = app.focused {
+            if let Some(hit) = app.hits.iter().find(|h| h.action == f_act) {
+                d.focus_ring(hit.rc, hit.radius);
+            }
+        }
+
+        // Floating dropdown popover on top of all content
         if let Some(menu) = app.pending_menu.take() {
             draw_dropdown_popover(app, d, &menu);
+        }
+
+        // Floating confirmation toast (auto-expires cleanly)
+        if let Some(ref toast) = app.toast {
+            draw_toast(d, toast);
         }
 
         let _ = d.rt.EndDraw(None, None);
@@ -1362,13 +1786,36 @@ unsafe fn paint_d2d(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-fn draw_dropdown_popover(app: &mut App, d: &D2dRenderer, menu: &OpenMenuSpec) {
-    let row_h = 32.0;
-    let pad = 6.0;
-    let count = menu.items.len().min(7).max(1);
-    let menu_h = count as f32 * row_h + pad * 2.0;
+fn draw_toast(d: &D2dRenderer, toast: &ToastMsg) {
+    let rc = rect_f(CLIENT_W - 296.0, CLIENT_H - 54.0, CLIENT_W - 24.0, CLIENT_H - 18.0);
+    d.popover_shadow(rc, 10.0);
+    d.card(
+        rc,
+        10.0,
+        C_ELEVATED,
+        if toast.is_error { C_RED } else { C_BORDER_STRONG },
+    );
+    let cy = (rc.top + rc.bottom) * 0.5;
+    if toast.is_error {
+        d.fill_circle(rc.left + 16.0, cy, 4.0, C_RED);
+    } else {
+        d.icon_check(rc.left + 16.0, cy, C_GREEN);
+    }
+    d.text_left(
+        &toast.text,
+        rect_f(rc.left + 30.0, rc.top, rc.right - 12.0, rc.bottom),
+        &d.fmt_small_med,
+        C_TEXT,
+    );
+}
 
-    // Flip upward if it would clip the bottom edge of the window
+fn draw_dropdown_popover(app: &mut App, d: &D2dRenderer, menu: &OpenMenuSpec) {
+    let row_h = 34.0;
+    let pad = 6.0;
+    let total = menu.items.len();
+    let visible = total.min(MAX_VISIBLE_DROPDOWN_ROWS).max(1);
+    let menu_h = visible as f32 * row_h + pad * 2.0;
+
     let top = if menu.anchor.bottom + 6.0 + menu_h <= CLIENT_H - 12.0 {
         menu.anchor.bottom + 6.0
     } else {
@@ -1376,34 +1823,41 @@ fn draw_dropdown_popover(app: &mut App, d: &D2dRenderer, menu: &OpenMenuSpec) {
     };
     let box_rc = rect_f(menu.anchor.left, top, menu.anchor.right, top + menu_h);
 
-    // Subtle dark halo + elevated popover surface
-    d.fill_rounded(
-        rect_f(box_rc.left - 2.0, box_rc.top - 2.0, box_rc.right + 2.0, box_rc.bottom + 4.0),
-        12.0,
-        C_BG,
-    );
+    d.popover_shadow(box_rc, 10.0);
     d.card(box_rc, 10.0, C_ELEVATED, C_BORDER_STRONG);
 
-    for (i, item) in menu.items.iter().take(7).enumerate() {
-        let ry = box_rc.top + pad + i as f32 * row_h;
+    let scroll = app
+        .dropdown_scroll
+        .min(total.saturating_sub(MAX_VISIBLE_DROPDOWN_ROWS));
+
+    for (vis_i, item) in menu
+        .items
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(MAX_VISIBLE_DROPDOWN_ROWS)
+    {
+        let offset = (vis_i - scroll) as f32;
+        let ry = box_rc.top + pad + offset * row_h;
         let row = rect_f(box_rc.left + 6.0, ry, box_rc.right - 6.0, ry + row_h - 2.0);
-        let sel = i == menu.selected;
-        let hov = app.hover == Some(Action::PickDropdown(menu.id, i));
+        let sel = vis_i == menu.selected;
+        let hov = app.hover == Some(Action::PickDropdown(menu.id, vis_i))
+            || app.dropdown_kbd_idx == vis_i;
         if hov {
-            d.fill_rounded(row, 6.0, C_BORDER_STRONG);
+            d.fill_rounded(row, 6.0, C_PRESSED);
         } else if sel {
             d.fill_rounded(row, 6.0, C_HOVER);
         }
         d.text_left(
             item,
-            rect_f(row.left + 10.0, row.top, row.right - 22.0, row.bottom),
+            rect_f(row.left + 12.0, row.top, row.right - 26.0, row.bottom),
             if sel { &d.fmt_small_med } else { &d.fmt_small },
             if sel || hov { C_TEXT } else { C_TEXT_SEC },
         );
         if sel {
-            d.fill_circle(row.right - 12.0, (row.top + row.bottom) * 0.5, 3.0, C_GREEN);
+            d.icon_check(row.right - 14.0, (row.top + row.bottom) * 0.5, C_GREEN);
         }
-        app.push_hit(row, Action::PickDropdown(menu.id, i));
+        app.push_hit(row, 6.0, Action::PickDropdown(menu.id, vis_i));
     }
 }
 
@@ -1411,58 +1865,58 @@ fn draw_sidebar(app: &mut App, d: &D2dRenderer) {
     d.fill_rect(rect_f(0.0, 0.0, SIDEBAR_W, CLIENT_H), C_SIDEBAR);
     d.line(SIDEBAR_W, 0.0, SIDEBAR_W, CLIENT_H, C_BORDER, 1.0);
 
-    // Brand mark + StreamFry
-    d.icon_brand(20.0, 24.0);
+    d.icon_brand(20.0, 25.0);
     d.text_left(
         "StreamFry",
-        rect_f(42.0, 16.0, 180.0, 46.0),
+        rect_f(42.0, 16.0, 176.0, 48.0),
         &d.fmt_card_title,
         C_TEXT,
     );
 
-    // Clean, minimal navigation
     let nav_items = [
-        (NavTab::Studio, "Studio", 74.0),
-        (NavTab::Sources, "Sources", 114.0),
-        (NavTab::Audio, "Audio", 154.0),
-        (NavTab::Settings, "Settings", 194.0),
+        (NavTab::Studio, "Studio", 76.0),
+        (NavTab::Sources, "Sources", 120.0),
+        (NavTab::Audio, "Audio", 164.0),
+        (NavTab::Settings, "Settings", 208.0),
     ];
     for (tab, label, y) in nav_items {
-        let rc = rect_f(14.0, y, SIDEBAR_W - 14.0, y + 34.0);
+        let rc = rect_f(12.0, y, SIDEBAR_W - 12.0, y + 38.0);
         let active = app.tab == tab;
         let hov = app.hover == Some(Action::Nav(tab));
+        let prs = app.pressed == Some(Action::Nav(tab));
         if active {
             d.fill_rounded(rc, 8.0, C_ELEVATED);
+            // Crisp left active accent pill
+            d.fill_rounded(rect_f(rc.left + 2.0, y + 9.0, rc.left + 5.0, y + 29.0), 1.5, C_TEXT);
+        } else if prs {
+            d.fill_rounded(rc, 8.0, C_PRESSED);
         } else if hov {
             d.fill_rounded(rc, 8.0, C_HOVER);
         }
         let col = if active { C_TEXT } else { C_TEXT_SEC };
         match tab {
-            NavTab::Studio => d.icon_grid(26.0, y + 10.0, col),
-            NavTab::Sources => d.icon_monitor(26.0, y + 10.0, col),
-            NavTab::Audio => d.icon_audio(26.0, y + 10.0, col),
-            NavTab::Settings => d.icon_gear(26.0, y + 10.0, col),
+            NavTab::Studio => d.icon_grid(26.0, y + 12.0, col),
+            NavTab::Sources => d.icon_monitor(26.0, y + 12.0, col),
+            NavTab::Audio => d.icon_audio(26.0, y + 12.0, col),
+            NavTab::Settings => d.icon_gear(26.0, y + 12.0, col),
         }
         d.text_left(
             label,
-            rect_f(48.0, y, rc.right - 10.0, y + 34.0),
+            rect_f(48.0, y, rc.right - 10.0, y + 38.0),
             if active { &d.fmt_body_med } else { &d.fmt_body },
             col,
         );
-        app.push_hit(rc, Action::Nav(tab));
+        app.push_hit(rc, 8.0, Action::Nav(tab));
     }
 
-    // Single compact footer card (Platform + Hotkeys)
-    let foot = rect_f(14.0, CLIENT_H - 76.0, SIDEBAR_W - 14.0, CLIENT_H - 16.0);
+    // Compact destination & hotkeys status card at bottom of sidebar
+    let foot = rect_f(12.0, CLIENT_H - 76.0, SIDEBAR_W - 12.0, CLIENT_H - 16.0);
+    let foot_hov = app.hover == Some(Action::Nav(NavTab::Settings));
     d.card(
         foot,
         10.0,
-        if app.hover == Some(Action::Nav(NavTab::Settings)) {
-            C_ELEVATED
-        } else {
-            C_CARD
-        },
-        C_BORDER,
+        if foot_hov { C_ELEVATED } else { C_CARD },
+        if foot_hov { C_BORDER_STRONG } else { C_BORDER },
     );
     let short_plat = match app.config.platform {
         Platform::YouTube => "YouTube Live",
@@ -1484,12 +1938,12 @@ fn draw_sidebar(app: &mut App, d: &D2dRenderer) {
         C_TEXT,
     );
     d.text_left(
-        "F9 Live  ·  F10 Mic",
+        "F9 Live, F10 Mic",
         rect_f(foot.left + 12.0, foot.top + 34.0, foot.right - 10.0, foot.top + 52.0),
         &d.fmt_micro,
         C_TEXT_MUTED,
     );
-    app.push_hit(foot, Action::Nav(NavTab::Settings));
+    app.push_hit(foot, 10.0, Action::Nav(NavTab::Settings));
 }
 
 fn draw_top_header(app: &mut App, d: &D2dRenderer) {
@@ -1501,7 +1955,7 @@ fn draw_top_header(app: &mut App, d: &D2dRenderer) {
     };
     d.text_left(
         title,
-        rect_f(228.0, 20.0, 350.0, 52.0),
+        rect_f(224.0, 18.0, 340.0, 52.0),
         &d.fmt_page_title,
         C_TEXT,
     );
@@ -1511,13 +1965,13 @@ fn draw_top_header(app: &mut App, d: &D2dRenderer) {
             C_RED_BG,
             C_RED,
             C_RED,
-            format!("Live · {}", format_uptime(app.telemetry.elapsed_secs)),
+            format!("Live {}", format_uptime(app.telemetry.elapsed_secs)),
         ),
         StreamState::Testing => (
             C_AMBER_BG,
             C_AMBER,
             C_AMBER,
-            format!("REC · {}", format_uptime(app.telemetry.elapsed_secs)),
+            format!("REC {}", format_uptime(app.telemetry.elapsed_secs)),
         ),
         StreamState::Starting => (C_AMBER_BG, C_AMBER, C_AMBER, "Connecting".into()),
         StreamState::Reconnecting => (C_AMBER_BG, C_AMBER, C_AMBER, "Reconnecting".into()),
@@ -1525,7 +1979,7 @@ fn draw_top_header(app: &mut App, d: &D2dRenderer) {
         StreamState::Idle => (C_GREEN_BG, C_GREEN, C_GREEN, "Ready".into()),
     };
     let pill_w = if matches!(app.telemetry.state, StreamState::Live | StreamState::Testing) {
-        112.0
+        106.0
     } else if matches!(
         app.telemetry.state,
         StreamState::Starting | StreamState::Reconnecting
@@ -1535,196 +1989,190 @@ fn draw_top_header(app: &mut App, d: &D2dRenderer) {
         70.0
     };
     d.badge_pill(
-        rect_f(328.0, 25.0, 328.0 + pill_w, 47.0),
+        rect_f(324.0, 24.0, 324.0 + pill_w, 46.0),
         &pill_lbl,
         pill_bg,
         pill_fg,
         Some(pill_dot),
     );
 
-    // Only 2 crisp actions in top-right: REC Test + Go Live
+    // Primary top-right broadcast controls (40px tall generous hit targets with hover/press states)
     let is_testing = matches!(app.telemetry.state, StreamState::Testing);
     let is_live = app.engine.is_active() && !is_testing;
 
-    let rec_rc = rect_f(774.0, 20.0, 878.0, 52.0);
+    let rec_rc = rect_f(774.0, 17.0, 882.0, 53.0);
+    let rec_hov = app.hover == Some(Action::ToggleRec);
+    let rec_prs = app.pressed == Some(Action::ToggleRec);
     d.card(
         rec_rc,
-        16.0,
+        18.0,
         if is_testing {
             C_RED_BG
-        } else if app.hover == Some(Action::ToggleRec) {
+        } else if rec_prs {
+            C_PRESSED
+        } else if rec_hov {
             C_ELEVATED
         } else {
             C_CARD
         },
         if is_testing { C_RED } else { C_BORDER_STRONG },
     );
-    d.fill_circle(rec_rc.left + 16.0, 36.0, 4.0, C_RED);
+    d.fill_circle(rec_rc.left + 17.0, 35.0, 4.0, C_RED);
     d.text_left(
-        if is_testing { "Stop" } else { "Test REC" },
-        rect_f(rec_rc.left + 28.0, rec_rc.top, rec_rc.right - 10.0, rec_rc.bottom),
+        if is_testing { "Stop REC" } else { "Test REC" },
+        rect_f(rec_rc.left + 29.0, rec_rc.top, rec_rc.right - 10.0, rec_rc.bottom),
         &d.fmt_small_med,
         if is_testing { C_RED } else { C_TEXT },
     );
-    app.push_hit(rec_rc, Action::ToggleRec);
+    app.push_hit(rec_rc, 18.0, Action::ToggleRec);
 
-    let live_rc = rect_f(890.0, 20.0, 1012.0, 52.0);
+    let live_rc = rect_f(894.0, 17.0, 1016.0, 53.0);
+    let live_hov = app.hover == Some(Action::ToggleLive);
+    let live_prs = app.pressed == Some(Action::ToggleLive);
     let (live_bg, live_fg, live_txt) = if is_live {
-        (C_RED, C_TEXT, "End Stream")
+        (
+            if live_hov || live_prs { C_RED_HOVER } else { C_RED },
+            C_TEXT,
+            "End Stream",
+        )
     } else {
-        (C_WHITE_BTN, C_WHITE_BTN_FG, "Go Live")
+        (
+            if live_prs {
+                C_WHITE_PRESS
+            } else if live_hov {
+                C_WHITE_HOVER
+            } else {
+                C_WHITE_BTN
+            },
+            C_WHITE_BTN_FG,
+            "Go Live",
+        )
     };
-    d.fill_rounded(live_rc, 16.0, live_bg);
+    d.fill_rounded(live_rc, 18.0, live_bg);
     d.text_center(live_txt, live_rc, &d.fmt_body_bold, live_fg);
-    app.push_hit(live_rc, Action::ToggleLive);
+    app.push_hit(live_rc, 18.0, Action::ToggleLive);
 }
 
 fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
-    let left = 228.0;
-    let right = 1012.0;
+    let left = 224.0;
+    let right = 1016.0;
 
-    // 1. Clean 3 KPI Cards (minimal, scannable)
-    let k_w = (right - left - 28.0) / 3.0;
-    let k_y0 = 68.0;
-    let k_y1 = 136.0;
-
-    let k1 = rect_f(left, k_y0, left + k_w, k_y1);
-    d.card(k1, 12.0, C_CARD, C_BORDER);
-    d.text_left(
-        "FPS",
-        rect_f(k1.left + 16.0, k1.top + 10.0, k1.right - 76.0, k1.top + 28.0),
-        &d.fmt_micro,
-        C_TEXT_MUTED,
-    );
-    let q_tag = format!("{}p{}", app.config.quality.dimensions().1, app.config.quality.fps());
-    d.badge_pill(
-        rect_f(k1.right - 68.0, k1.top + 10.0, k1.right - 12.0, k1.top + 28.0),
-        &q_tag,
-        C_GREEN_BG,
-        C_GREEN,
-        None,
-    );
-    let fps_str = if app.engine.is_active() {
-        format!("{:.1}", app.telemetry.fps)
-    } else {
-        format!("{}", app.config.quality.fps())
-    };
-    d.text_left(
-        &fps_str,
-        rect_f(k1.left + 16.0, k1.top + 32.0, k1.right - 16.0, k1.bottom - 8.0),
-        &d.fmt_kpi,
-        C_TEXT,
-    );
-
-    let k2 = rect_f(k1.right + 14.0, k_y0, k1.right + 14.0 + k_w, k_y1);
-    d.card(k2, 12.0, C_CARD, C_BORDER);
-    d.text_left(
-        "Bitrate",
-        rect_f(k2.left + 16.0, k2.top + 10.0, k2.right - 84.0, k2.top + 28.0),
-        &d.fmt_micro,
-        C_TEXT_MUTED,
-    );
-    let drop_tag = format!("{} drop", app.telemetry.dropped_frames);
-    d.badge_pill(
-        rect_f(k2.right - 68.0, k2.top + 10.0, k2.right - 12.0, k2.top + 28.0),
-        &drop_tag,
-        if app.telemetry.dropped_frames == 0 {
-            C_ELEVATED
-        } else {
-            C_RED_BG
-        },
-        if app.telemetry.dropped_frames == 0 {
-            C_TEXT_SEC
-        } else {
-            C_RED
-        },
-        None,
-    );
-    let br_str = if app.engine.is_active() {
-        format!("{:.0} kbps", app.telemetry.bitrate_kbps)
-    } else {
-        format!("{} kbps", app.config.quality.bitrate_kbps())
-    };
-    d.text_left(
-        &br_str,
-        rect_f(k2.left + 16.0, k2.top + 32.0, k2.right - 16.0, k2.bottom - 8.0),
-        &d.fmt_kpi,
-        C_TEXT,
-    );
-
-    let k3 = rect_f(k2.right + 14.0, k_y0, right, k_y1);
-    d.card(k3, 12.0, C_CARD, C_BORDER);
-    d.text_left(
-        "Memory",
-        rect_f(k3.left + 16.0, k3.top + 10.0, k3.right - 84.0, k3.top + 28.0),
-        &d.fmt_micro,
-        C_TEXT_MUTED,
-    );
-    let enc_tag = app.hardware.resolve_encoder(app.config.encoder).label();
-    d.badge_pill(
-        rect_f(k3.right - 84.0, k3.top + 10.0, k3.right - 12.0, k3.top + 28.0),
-        enc_tag,
-        C_GREEN_BG,
-        C_GREEN,
-        None,
-    );
-    let ram_str = format!("{:.0} MB", app.telemetry.total_ram_mb);
-    d.text_left(
-        &ram_str,
-        rect_f(k3.left + 16.0, k3.top + 32.0, k3.right - 16.0, k3.bottom - 8.0),
-        &d.fmt_kpi,
-        C_TEXT,
-    );
-
-    // 2. Clean 16:9 Live Preview Card
-    let pv = rect_f(left, 152.0, right, 434.0);
+    // 1. Hero Broadcast Monitor Card (Preview is the visual centerpiece!)
+    let pv = rect_f(left, 68.0, right, 404.0);
     d.card(pv, 12.0, C_CARD, C_BORDER);
-    d.text_left(
-        "Preview",
-        rect_f(pv.left + 18.0, pv.top + 10.0, pv.left + 100.0, pv.top + 32.0),
-        &d.fmt_card_title,
-        C_TEXT,
-    );
-    d.text_right(
-        if app.config.preview_enabled { "On" } else { "Paused" },
-        rect_f(pv.right - 116.0, pv.top + 11.0, pv.right - 60.0, pv.top + 31.0),
-        &d.fmt_micro,
-        C_TEXT_MUTED,
-    );
-    let pv_sw = rect_f(pv.right - 52.0, pv.top + 12.0, pv.right - 16.0, pv.top + 30.0);
-    d.toggle_switch(pv_sw, app.config.preview_enabled);
-    app.push_hit(rect_f(pv.right - 112.0, pv.top + 6.0, pv.right - 12.0, pv.top + 36.0), Action::TogglePreview);
 
-    let well = rect_f(pv.left + 16.0, pv.top + 40.0, pv.right - 16.0, pv.bottom - 14.0);
+    // Inset cinema viewport with crisp 16:9 live feed (448 x 252)
+    let well = rect_f(pv.left + 16.0, pv.top + 12.0, pv.right - 16.0, pv.top + 272.0);
     d.card(well, 10.0, C_CARD_INNER, C_BORDER);
-    // Exact 16:9 centered canvas (400 x 225)
-    let canvas = rect_f(420.0, 194.0, 820.0, 419.0);
+
+    let canvas = rect_f(396.0, well.top + 4.0, 844.0, well.top + 256.0);
     if app.config.preview_enabled {
         d.draw_preview(canvas);
         d.stroke_rounded(canvas, 4.0, C_BORDER, 1.0);
     } else {
         d.text_center(
-            "Preview Paused (0% GPU/CPU)",
+            "Preview paused — 0% GPU/CPU preview load",
             well,
             &d.fmt_body,
             C_TEXT_MUTED,
         );
     }
 
-    // 3. Clean 2-Card Bottom Control Dock (Left: Scene & Sources | Right: Audio Mixer)
-    let b_y0 = 448.0;
-    let b_y1 = 638.0;
+    // Subtle floating overlay source pill (top-left inside viewport)
+    let src_tag = match app.config.capture_mode {
+        CaptureMode::Display => app.hardware.display_by_index(app.config.display_index).name,
+        CaptureMode::Window => app
+            .config
+            .window_title
+            .clone()
+            .unwrap_or_else(|| "No window selected".into()),
+    };
+    let tag_rc = rect_f(well.left + 12.0, well.top + 12.0, well.left + 216.0, well.top + 36.0);
+    d.fill_rounded(tag_rc, 12.0, C_SCRIM_PILL);
+    d.text_left(
+        &src_tag,
+        rect_f(tag_rc.left + 10.0, tag_rc.top, tag_rc.right - 10.0, tag_rc.bottom),
+        &d.fmt_micro,
+        C_TEXT_SEC,
+    );
 
-    let left_dock = rect_f(left, b_y0, 610.0, b_y1);
+    // Floating Preview toggle (top-right inside viewport)
+    let pv_pill = rect_f(well.right - 116.0, well.top + 12.0, well.right - 12.0, well.top + 36.0);
+    d.fill_rounded(pv_pill, 12.0, C_SCRIM_PILL);
+    d.text_left(
+        "Preview",
+        rect_f(pv_pill.left + 10.0, pv_pill.top, pv_pill.right - 44.0, pv_pill.bottom),
+        &d.fmt_micro,
+        C_TEXT_SEC,
+    );
+    d.toggle_switch(
+        rect_f(pv_pill.right - 40.0, pv_pill.top + 4.0, pv_pill.right - 8.0, pv_pill.bottom - 4.0),
+        app.config.preview_enabled,
+        app.hover == Some(Action::TogglePreview),
+    );
+    app.push_hit(pv_pill, 12.0, Action::TogglePreview);
+
+    // Unified Broadcast Telemetry Strip cleanly inside the bottom of the preview card
+    let strip_y0 = well.bottom + 10.0; // 350.0
+    let strip_y1 = pv.bottom - 10.0;   // 394.0 (44px tall)
+    let seg_w = (right - left - 32.0) / 5.0;
+    let fps_val = if app.engine.is_active() {
+        format!("{:.1} fps", app.telemetry.fps)
+    } else {
+        format!("{} fps", app.config.quality.fps())
+    };
+    let br_val = if app.engine.is_active() {
+        format!("{:.0} kbps", app.telemetry.bitrate_kbps)
+    } else {
+        format!("{} kbps", app.config.quality.bitrate_kbps())
+    };
+    let drop_val = format!("{}", app.telemetry.dropped_frames);
+    let ram_val = format!("{:.0} MB", app.telemetry.total_ram_mb);
+    let enc_val = app.hardware.resolve_encoder(app.config.encoder).label().to_string();
+
+    let metrics = [
+        ("Output", fps_val, C_TEXT),
+        ("Bitrate", br_val, C_TEXT),
+        (
+            "Dropped",
+            drop_val,
+            if app.telemetry.dropped_frames == 0 { C_GREEN } else { C_RED },
+        ),
+        ("Memory", ram_val, C_TEXT),
+        ("Encoder", enc_val, C_GREEN),
+    ];
+    for (i, (lbl, val, vcol)) in metrics.iter().enumerate() {
+        let sx = pv.left + 16.0 + i as f32 * seg_w;
+        if i > 0 {
+            d.line(sx, strip_y0 + 4.0, sx, strip_y1 - 4.0, C_BORDER, 1.0);
+        }
+        d.text_left(
+            lbl,
+            rect_f(sx + 12.0, strip_y0, sx + seg_w - 8.0, strip_y0 + 16.0),
+            &d.fmt_micro,
+            C_TEXT_MUTED,
+        );
+        d.text_left(
+            val,
+            rect_f(sx + 12.0, strip_y0 + 18.0, sx + seg_w - 8.0, strip_y1),
+            &d.fmt_metric,
+            *vcol,
+        );
+    }
+
+    // 2. Clean 2-Card Bottom Control Dock (Scene & Sources | Audio)
+    let b_y0 = 418.0;
+    let b_y1 = 646.0;
+
+    let left_dock = rect_f(left, b_y0, 612.0, b_y1);
     d.card(left_dock, 12.0, C_CARD, C_BORDER);
     d.text_left(
         "Scene & Sources",
-        rect_f(left_dock.left + 18.0, left_dock.top + 12.0, left_dock.left + 180.0, left_dock.top + 34.0),
+        rect_f(left_dock.left + 20.0, b_y0 + 14.0, left_dock.left + 200.0, b_y0 + 36.0),
         &d.fmt_card_title,
         C_TEXT,
     );
 
-    // Scene dropdown (replaces 4 bulky rows!)
     let scene_names: Vec<String> = ScenePreset::ALL.iter().map(|s| s.label().into()).collect();
     let scene_idx = ScenePreset::ALL
         .iter()
@@ -1733,33 +2181,36 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::Scene,
-        rect_f(left_dock.left + 18.0, left_dock.top + 44.0, left_dock.right - 18.0, left_dock.top + 80.0),
+        rect_f(left_dock.left + 20.0, b_y0 + 46.0, left_dock.right - 20.0, b_y0 + 84.0),
         scene_names,
         scene_idx,
+        false,
     );
 
-    // 2x2 quick source toggle grid (clean & minimal)
     let src_tiles = [
         (app.config.capture_mode == CaptureMode::Display, "Display"),
         (app.config.capture_mode == CaptureMode::Window, "Window"),
         (app.config.webcam_enabled, "Webcam"),
         (app.config.image_overlay_enabled, "PNG Overlay"),
     ];
-    let tile_w = (left_dock.right - left_dock.left - 46.0) / 2.0;
+    let tile_w = (left_dock.right - left_dock.left - 52.0) / 2.0;
     for (i, (on, label)) in src_tiles.iter().enumerate() {
         let col = (i % 2) as f32;
         let row = (i / 2) as f32;
         let tr = rect_f(
-            left_dock.left + 18.0 + col * (tile_w + 10.0),
-            left_dock.top + 94.0 + row * 44.0,
-            left_dock.left + 18.0 + col * (tile_w + 10.0) + tile_w,
-            left_dock.top + 130.0 + row * 44.0,
+            left_dock.left + 20.0 + col * (tile_w + 12.0),
+            b_y0 + 100.0 + row * 54.0,
+            left_dock.left + 20.0 + col * (tile_w + 12.0) + tile_w,
+            b_y0 + 144.0 + row * 54.0,
         );
         let hov = app.hover == Some(Action::ToggleSource(i));
+        let prs = app.pressed == Some(Action::ToggleSource(i));
         d.card(
             tr,
             8.0,
-            if *on {
+            if prs {
+                C_PRESSED
+            } else if *on {
                 C_ELEVATED
             } else if hov {
                 C_HOVER
@@ -1768,70 +2219,82 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
             },
             if *on { C_BORDER_STRONG } else { C_BORDER },
         );
-        d.fill_circle(
-            tr.left + 14.0,
-            (tr.top + tr.bottom) * 0.5,
-            3.5,
-            if *on { C_GREEN } else { C_TEXT_MUTED },
-        );
+        let icol = if *on { C_TEXT } else { C_TEXT_MUTED };
+        let iy = (tr.top + tr.bottom) * 0.5 - 6.75;
+        match i {
+            0 => d.icon_monitor(tr.left + 12.0, iy, icol),
+            1 => d.icon_window(tr.left + 12.0, iy, icol),
+            2 => d.icon_camera(tr.left + 12.0, iy, icol),
+            _ => d.icon_image(tr.left + 12.0, iy, icol),
+        }
         d.text_left(
             label,
-            rect_f(tr.left + 26.0, tr.top, tr.right - 10.0, tr.bottom),
+            rect_f(tr.left + 34.0, tr.top, tr.right - 26.0, tr.bottom),
             if *on { &d.fmt_small_med } else { &d.fmt_small },
             if *on { C_TEXT } else { C_TEXT_SEC },
         );
-        app.push_hit(tr, Action::ToggleSource(i));
+        d.fill_circle(
+            tr.right - 14.0,
+            (tr.top + tr.bottom) * 0.5,
+            3.5,
+            if *on { C_GREEN } else { C_BORDER_STRONG },
+        );
+        app.push_hit(tr, 8.0, Action::ToggleSource(i));
     }
 
-    // Right Dock: Audio Mixer
-    let right_dock = rect_f(624.0, b_y0, right, b_y1);
+    // Right Dock: Audio
+    let right_dock = rect_f(628.0, b_y0, right, b_y1);
     d.card(right_dock, 12.0, C_CARD, C_BORDER);
     d.text_left(
         "Audio",
-        rect_f(right_dock.left + 18.0, right_dock.top + 12.0, right_dock.left + 120.0, right_dock.top + 34.0),
+        rect_f(right_dock.left + 20.0, b_y0 + 14.0, right_dock.left + 140.0, b_y0 + 36.0),
         &d.fmt_card_title,
         C_TEXT,
     );
 
+    let g_active = app.hover == Some(Action::GameSlider) || app.drag == DragTarget::GameSlider;
     let g_sl = draw_mixer_strip(
         d,
-        right_dock.left + 18.0,
-        right_dock.top + 46.0,
-        right_dock.right - 18.0,
+        right_dock.left + 20.0,
+        b_y0 + 54.0,
+        right_dock.right - 20.0,
         "Game Audio",
         app.config.game_audio_enabled,
         app.config.game_volume_pct,
         app.audio_controls.game_peak(),
+        g_active,
     );
     app.game_slider_rc = g_sl.0;
-    app.push_hit(g_sl.0, Action::GameSlider);
-    app.push_hit(g_sl.1, Action::ToggleGameMute);
+    app.push_hit(g_sl.0, 6.0, Action::GameSlider);
+    app.push_hit(g_sl.1, 10.0, Action::ToggleGameMute);
 
+    let m_active = app.hover == Some(Action::MicSlider) || app.drag == DragTarget::MicSlider;
     let m_sl = draw_mixer_strip(
         d,
-        right_dock.left + 18.0,
-        right_dock.top + 118.0,
-        right_dock.right - 18.0,
+        right_dock.left + 20.0,
+        b_y0 + 142.0,
+        right_dock.right - 20.0,
         "Microphone",
         app.config.mic_enabled,
         app.config.mic_volume_pct,
         app.audio_controls.mic_peak(),
+        m_active,
     );
     app.mic_slider_rc = m_sl.0;
-    app.push_hit(m_sl.0, Action::MicSlider);
-    app.push_hit(m_sl.1, Action::ToggleMicMute);
+    app.push_hit(m_sl.0, 6.0, Action::MicSlider);
+    app.push_hit(m_sl.1, 10.0, Action::ToggleMicMute);
 }
 
 fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
-    let left = 228.0;
-    let right = 1012.0;
+    let left = 224.0;
+    let right = 1016.0;
 
-    // Card 1: Capture Source (2 crisp dropdowns!)
-    let c1 = rect_f(left, 68.0, right, 214.0);
+    // Card 1: Capture Source
+    let c1 = rect_f(left, 68.0, right, 216.0);
     d.card(c1, 12.0, C_CARD, C_BORDER);
     d.text_left(
         "Capture",
-        rect_f(left + 20.0, 82.0, left + 200.0, 106.0),
+        rect_f(left + 20.0, 84.0, left + 200.0, 108.0),
         &d.fmt_card_title,
         C_TEXT,
     );
@@ -1840,12 +2303,13 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::CaptureMode,
-        rect_f(left + 20.0, 140.0, 480.0, 178.0),
+        rect_f(left + 20.0, 140.0, 476.0, 180.0),
         vec!["Display Capture".into(), "Window Capture".into()],
         if app.config.capture_mode == CaptureMode::Display { 0 } else { 1 },
+        false,
     );
 
-    d.text_left("Target", rect_f(500.0, 118.0, 880.0, 136.0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Target", rect_f(496.0, 118.0, 880.0, 136.0), &d.fmt_micro, C_TEXT_MUTED);
     let (targets, t_sel) = match app.config.capture_mode {
         CaptureMode::Display => {
             let items: Vec<String> = app.hardware.displays.iter().map(|x| x.name.clone()).collect();
@@ -1870,22 +2334,25 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::CaptureTarget,
-        rect_f(500.0, 140.0, 900.0, 178.0),
+        rect_f(496.0, 140.0, 896.0, 180.0),
         targets,
         t_sel,
+        false,
     );
 
-    let ref_btn = rect_f(912.0, 140.0, right - 20.0, 178.0);
+    let ref_btn = rect_f(908.0, 140.0, right - 20.0, 180.0);
+    let ref_hov = app.hover == Some(Action::RefreshWindows);
+    let ref_prs = app.pressed == Some(Action::RefreshWindows);
     d.card(
         ref_btn,
         8.0,
-        if app.hover == Some(Action::RefreshWindows) { C_ELEVATED } else { C_CARD_INNER },
+        if ref_prs { C_PRESSED } else if ref_hov { C_ELEVATED } else { C_CARD_INNER },
         C_BORDER_STRONG,
     );
     d.text_center("Refresh", ref_btn, &d.fmt_small_med, C_TEXT);
-    app.push_hit(ref_btn, Action::RefreshWindows);
+    app.push_hit(ref_btn, 8.0, Action::RefreshWindows);
 
-    // Card 2: Webcam PiP (toggle + 3 dropdowns!)
+    // Card 2: Webcam PiP (dimmed when toggled OFF for clear disabled hierarchy)
     let c2 = rect_f(left, 232.0, right, 396.0);
     d.card(c2, 12.0, C_CARD, C_BORDER);
     d.text_left(
@@ -1895,10 +2362,12 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
         C_TEXT,
     );
     let cam_sw = rect_f(right - 56.0, 250.0, right - 20.0, 270.0);
-    d.toggle_switch(cam_sw, app.config.webcam_enabled);
-    app.push_hit(cam_sw, Action::ToggleWebcam);
+    d.toggle_switch(cam_sw, app.config.webcam_enabled, app.hover == Some(Action::ToggleWebcam));
+    app.push_hit(cam_sw, 10.0, Action::ToggleWebcam);
 
-    d.text_left("Camera", rect_f(left + 20.0, 290.0, 560.0, 308.0), &d.fmt_micro, C_TEXT_MUTED);
+    let cam_off = !app.config.webcam_enabled;
+    let cam_lbl_col = if cam_off { C_TEXT_DISABLED } else { C_TEXT_MUTED };
+    d.text_left("Camera", rect_f(left + 20.0, 290.0, 560.0, 308.0), &d.fmt_micro, cam_lbl_col);
     let cams = if app.hardware.webcams.is_empty() {
         vec!["No webcam detected".into()]
     } else {
@@ -1913,12 +2382,13 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::WebcamDevice,
-        rect_f(left + 20.0, 312.0, 560.0, 350.0),
+        rect_f(left + 20.0, 312.0, 560.0, 352.0),
         cams,
         cam_sel,
+        cam_off,
     );
 
-    d.text_left("Corner", rect_f(578.0, 290.0, 770.0, 308.0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Corner", rect_f(578.0, 290.0, 770.0, 308.0), &d.fmt_micro, cam_lbl_col);
     let pip_corners: Vec<String> = OverlayCorner::PIP_CORNERS.iter().map(|c| c.label().into()).collect();
     let pip_c_sel = OverlayCorner::PIP_CORNERS
         .iter()
@@ -1927,12 +2397,13 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::WebcamCorner,
-        rect_f(578.0, 312.0, 780.0, 350.0),
+        rect_f(578.0, 312.0, 780.0, 352.0),
         pip_corners,
         pip_c_sel,
+        cam_off,
     );
 
-    d.text_left("Size", rect_f(798.0, 290.0, right - 20.0, 308.0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Size", rect_f(798.0, 290.0, right - 20.0, 308.0), &d.fmt_micro, cam_lbl_col);
     let sizes: Vec<String> = OverlaySize::ALL.iter().map(|s| s.label().into()).collect();
     let w_sz_sel = OverlaySize::ALL
         .iter()
@@ -1941,26 +2412,28 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::WebcamSize,
-        rect_f(798.0, 312.0, right - 20.0, 350.0),
+        rect_f(798.0, 312.0, right - 20.0, 352.0),
         sizes.clone(),
         w_sz_sel,
+        cam_off,
     );
 
-    // Card 3: PNG Overlay (toggle + Browse + 2 dropdowns!)
-    let c3 = rect_f(left, 414.0, right, 594.0);
+    // Card 3: PNG Overlay
+    let c3 = rect_f(left, 412.0, right, 600.0);
     d.card(c3, 12.0, C_CARD, C_BORDER);
     d.text_left(
         "PNG Overlay",
-        rect_f(left + 20.0, 430.0, left + 220.0, 454.0),
+        rect_f(left + 20.0, 428.0, left + 220.0, 452.0),
         &d.fmt_card_title,
         C_TEXT,
     );
-    let img_sw = rect_f(right - 56.0, 432.0, right - 20.0, 452.0);
-    d.toggle_switch(img_sw, app.config.image_overlay_enabled);
-    app.push_hit(img_sw, Action::ToggleImage);
+    let img_sw = rect_f(right - 56.0, 430.0, right - 20.0, 450.0);
+    d.toggle_switch(img_sw, app.config.image_overlay_enabled, app.hover == Some(Action::ToggleImage));
+    app.push_hit(img_sw, 10.0, Action::ToggleImage);
 
-    d.text_left("Image File", rect_f(left + 20.0, 472.0, 560.0, 490.0), &d.fmt_micro, C_TEXT_MUTED);
-    let file_box = rect_f(left + 20.0, 494.0, 740.0, 532.0);
+    let img_off = !app.config.image_overlay_enabled;
+    d.text_left("Image file", rect_f(left + 20.0, 470.0, 560.0, 488.0), &d.fmt_micro, C_TEXT_MUTED);
+    let file_box = rect_f(left + 20.0, 492.0, 740.0, 532.0);
     d.card(file_box, 8.0, C_CARD_INNER, C_BORDER);
     let file_lbl = app
         .config
@@ -1976,15 +2449,27 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
         if app.config.image_overlay_path.is_some() { C_TEXT } else { C_TEXT_MUTED },
     );
 
-    let br_btn = rect_f(752.0, 494.0, 892.0, 532.0);
-    d.fill_rounded(br_btn, 8.0, C_WHITE_BTN);
+    let br_btn = rect_f(752.0, 492.0, 892.0, 532.0);
+    let br_bg = if app.pressed == Some(Action::BrowsePng) {
+        C_WHITE_PRESS
+    } else if app.hover == Some(Action::BrowsePng) {
+        C_WHITE_HOVER
+    } else {
+        C_WHITE_BTN
+    };
+    d.fill_rounded(br_btn, 8.0, br_bg);
     d.text_center("Browse PNG", br_btn, &d.fmt_small_med, C_WHITE_BTN_FG);
-    app.push_hit(br_btn, Action::BrowsePng);
+    app.push_hit(br_btn, 8.0, Action::BrowsePng);
 
-    let cl_btn = rect_f(904.0, 494.0, right - 20.0, 532.0);
-    d.card(cl_btn, 8.0, C_CARD_INNER, C_BORDER);
+    let cl_btn = rect_f(904.0, 492.0, right - 20.0, 532.0);
+    d.card(
+        cl_btn,
+        8.0,
+        if app.hover == Some(Action::ClearPng) { C_HOVER } else { C_CARD_INNER },
+        C_BORDER,
+    );
     d.text_center("Clear", cl_btn, &d.fmt_small, C_TEXT_SEC);
-    app.push_hit(cl_btn, Action::ClearPng);
+    app.push_hit(cl_btn, 8.0, Action::ClearPng);
 
     let img_modes: Vec<String> = OverlayCorner::IMAGE_MODES.iter().map(|c| c.label().into()).collect();
     let img_m_sel = OverlayCorner::IMAGE_MODES
@@ -1994,9 +2479,10 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::ImageCorner,
-        rect_f(left + 20.0, 544.0, 560.0, 580.0),
+        rect_f(left + 20.0, 544.0, 560.0, 584.0),
         img_modes,
         img_m_sel,
+        img_off,
     );
 
     let img_sz_sel = OverlaySize::ALL
@@ -2006,17 +2492,18 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::ImageSize,
-        rect_f(578.0, 544.0, right - 20.0, 580.0),
+        rect_f(578.0, 544.0, right - 20.0, 584.0),
         sizes,
         img_sz_sel,
+        img_off,
     );
 }
 
 fn draw_audio_page(app: &mut App, d: &D2dRenderer) {
-    let left = 228.0;
-    let right = 1012.0;
+    let left = 224.0;
+    let right = 1016.0;
 
-    let c1 = rect_f(left, 68.0, right, 396.0);
+    let c1 = rect_f(left, 68.0, right, 404.0);
     d.card(c1, 12.0, C_CARD, C_BORDER);
     d.text_left(
         "Audio Mixer",
@@ -2024,7 +2511,14 @@ fn draw_audio_page(app: &mut App, d: &D2dRenderer) {
         &d.fmt_card_title,
         C_TEXT,
     );
+    d.text_right(
+        "Scroll wheel or arrow keys adjust by 5%",
+        rect_f(560.0, 86.0, right - 20.0, 106.0),
+        &d.fmt_micro,
+        C_TEXT_MUTED,
+    );
 
+    let g_active = app.hover == Some(Action::GameSlider) || app.drag == DragTarget::GameSlider;
     let g_sl = draw_mixer_strip(
         d,
         left + 20.0,
@@ -2034,11 +2528,13 @@ fn draw_audio_page(app: &mut App, d: &D2dRenderer) {
         app.config.game_audio_enabled,
         app.config.game_volume_pct,
         app.audio_controls.game_peak(),
+        g_active,
     );
     app.game_slider_rc = g_sl.0;
-    app.push_hit(g_sl.0, Action::GameSlider);
-    app.push_hit(g_sl.1, Action::ToggleGameMute);
+    app.push_hit(g_sl.0, 6.0, Action::GameSlider);
+    app.push_hit(g_sl.1, 10.0, Action::ToggleGameMute);
 
+    let m_active = app.hover == Some(Action::MicSlider) || app.drag == DragTarget::MicSlider;
     let m_sl = draw_mixer_strip(
         d,
         left + 20.0,
@@ -2048,13 +2544,13 @@ fn draw_audio_page(app: &mut App, d: &D2dRenderer) {
         app.config.mic_enabled,
         app.config.mic_volume_pct,
         app.audio_controls.mic_peak(),
+        m_active,
     );
     app.mic_slider_rc = m_sl.0;
-    app.push_hit(m_sl.0, Action::MicSlider);
-    app.push_hit(m_sl.1, Action::ToggleMicMute);
+    app.push_hit(m_sl.0, 6.0, Action::MicSlider);
+    app.push_hit(m_sl.1, 10.0, Action::ToggleMicMute);
 
-    // Mic Device dropdown + Noise Gate toggle side-by-side
-    d.text_left("Microphone Device", rect_f(left + 20.0, 304.0, 560.0, 322.0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Microphone device", rect_f(left + 20.0, 308.0, 560.0, 326.0), &d.fmt_micro, C_TEXT_MUTED);
     let mut mic_names = vec!["Default System Microphone".to_string()];
     let mut mic_sel = 0usize;
     for (idx, m) in app.mics.iter().enumerate() {
@@ -2066,13 +2562,20 @@ fn draw_audio_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::MicDevice,
-        rect_f(left + 20.0, 328.0, 720.0, 366.0),
+        rect_f(left + 20.0, 332.0, 720.0, 372.0),
         mic_names,
         mic_sel,
+        false,
     );
 
-    let gate_box = rect_f(738.0, 328.0, right - 20.0, 366.0);
-    d.card(gate_box, 8.0, C_CARD_INNER, C_BORDER);
+    let gate_box = rect_f(738.0, 332.0, right - 20.0, 372.0);
+    let gate_hov = app.hover == Some(Action::ToggleNoiseGate);
+    d.card(
+        gate_box,
+        8.0,
+        if gate_hov { C_HOVER } else { C_CARD_INNER },
+        if gate_hov { C_BORDER_STRONG } else { C_BORDER },
+    );
     d.text_left(
         "Noise Gate",
         rect_f(gate_box.left + 14.0, gate_box.top, gate_box.right - 56.0, gate_box.bottom),
@@ -2080,19 +2583,20 @@ fn draw_audio_page(app: &mut App, d: &D2dRenderer) {
         C_TEXT,
     );
     d.toggle_switch(
-        rect_f(gate_box.right - 48.0, gate_box.top + 9.0, gate_box.right - 12.0, gate_box.top + 29.0),
+        rect_f(gate_box.right - 48.0, gate_box.top + 10.0, gate_box.right - 12.0, gate_box.top + 30.0),
         app.config.mic_noise_gate,
+        gate_hov,
     );
-    app.push_hit(gate_box, Action::ToggleNoiseGate);
+    app.push_hit(gate_box, 8.0, Action::ToggleNoiseGate);
 }
 
 fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
-    let left = 228.0;
-    let right = 1012.0;
+    let left = 224.0;
+    let right = 1016.0;
     let is_custom = app.config.platform == Platform::Custom;
 
-    // Card 1: Stream (Platform dropdown + Stream Key — Ingest URL only shown for Custom!)
-    let c1_bot = if is_custom { 286.0 } else { 216.0 };
+    // Card 1: Stream
+    let c1_bot = if is_custom { 288.0 } else { 216.0 };
     let c1 = rect_f(left, 68.0, right, c1_bot);
     d.card(c1, 12.0, C_CARD, C_BORDER);
     d.text_left(
@@ -2102,15 +2606,14 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
         C_TEXT,
     );
     d.badge_pill(
-        rect_f(right - 118.0, 83.0, right - 20.0, 103.0),
+        rect_f(right - 116.0, 83.0, right - 20.0, 103.0),
         "Encrypted",
         C_GREEN_BG,
         C_GREEN,
         None,
     );
 
-    // Row 1: Platform dropdown (left) + Stream Key + Paste/Show/Clear (right)
-    d.text_left("Platform", rect_f(left + 20.0, 120.0, 440.0, 138.0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Platform", rect_f(left + 20.0, 118.0, 440.0, 136.0), &d.fmt_micro, C_TEXT_MUTED);
     let plats: Vec<String> = Platform::ALL.iter().map(|p| p.label().into()).collect();
     let p_sel = Platform::ALL
         .iter()
@@ -2119,84 +2622,176 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::Platform,
-        rect_f(left + 20.0, 142.0, 456.0, 180.0),
+        rect_f(left + 20.0, 140.0, 456.0, 180.0),
         plats,
         p_sel,
+        false,
     );
 
-    d.text_left("Stream Key", rect_f(476.0, 120.0, 740.0, 138.0), &d.fmt_micro, C_TEXT_MUTED);
-    let key_box = rect_f(476.0, 142.0, 764.0, 180.0);
-    d.card(key_box, 8.0, C_CARD_INNER, C_BORDER);
-    let raw_key = app.config.get_stream_key(app.config.platform);
-    let key_disp = if raw_key.is_empty() {
-        "Paste your key".to_string()
-    } else if app.key_visible {
-        raw_key.clone()
+    d.text_left("Stream key (type or Ctrl+V)", rect_f(476.0, 118.0, 740.0, 136.0), &d.fmt_micro, C_TEXT_MUTED);
+    let key_box = rect_f(476.0, 140.0, 760.0, 180.0);
+    let key_editing = app.active_field == Some(TextField::StreamKey);
+    let key_hov = app.hover == Some(Action::FocusField(TextField::StreamKey));
+    d.card(
+        key_box,
+        8.0,
+        if key_editing { C_HOVER } else { C_CARD_INNER },
+        if key_editing {
+            C_TEXT
+        } else if key_hov {
+            C_BORDER_STRONG
+        } else {
+            C_BORDER
+        },
+    );
+    let raw_key = if key_editing {
+        app.key_buf.clone()
     } else {
-        "•".repeat(raw_key.len().clamp(10, 24))
+        app.config.get_stream_key(app.config.platform)
+    };
+    let show_caret = key_editing && (app.caret_tick / 2) % 2 == 0;
+    let key_disp = if raw_key.is_empty() {
+        if key_editing {
+            if show_caret { "|".to_string() } else { String::new() }
+        } else {
+            "Click to type or paste key".to_string()
+        }
+    } else {
+        let base = if app.key_visible {
+            let chars: Vec<char> = raw_key.chars().collect();
+            if chars.len() > 28 && key_editing {
+                format!("…{}", chars[chars.len() - 27..].iter().collect::<String>())
+            } else {
+                raw_key.clone()
+            }
+        } else {
+            "•".repeat(raw_key.chars().count().min(28))
+        };
+        if show_caret {
+            format!("{base}|")
+        } else {
+            base
+        }
     };
     d.text_left(
         &key_disp,
         rect_f(key_box.left + 12.0, key_box.top, key_box.right - 12.0, key_box.bottom),
         &d.fmt_small,
-        if raw_key.is_empty() { C_TEXT_MUTED } else { C_TEXT },
+        if raw_key.is_empty() && !key_editing { C_TEXT_MUTED } else { C_TEXT },
     );
+    app.push_hit(key_box, 8.0, Action::FocusField(TextField::StreamKey));
 
-    let paste_k = rect_f(774.0, 142.0, 868.0, 180.0);
-    d.fill_rounded(paste_k, 8.0, C_WHITE_BTN);
+    let paste_k = rect_f(770.0, 140.0, 868.0, 180.0);
+    let pk_bg = if app.pressed == Some(Action::PasteKey) {
+        C_WHITE_PRESS
+    } else if app.hover == Some(Action::PasteKey) {
+        C_WHITE_HOVER
+    } else {
+        C_WHITE_BTN
+    };
+    d.fill_rounded(paste_k, 8.0, pk_bg);
     d.text_center("Paste Key", paste_k, &d.fmt_small_med, C_WHITE_BTN_FG);
-    app.push_hit(paste_k, Action::PasteKey);
+    app.push_hit(paste_k, 8.0, Action::PasteKey);
 
-    let show_k = rect_f(878.0, 142.0, 934.0, 180.0);
-    d.card(show_k, 8.0, C_ELEVATED, C_BORDER_STRONG);
+    let show_k = rect_f(878.0, 140.0, 936.0, 180.0);
+    d.card(
+        show_k,
+        8.0,
+        if app.hover == Some(Action::ToggleShowKey) { C_PRESSED } else { C_ELEVATED },
+        C_BORDER_STRONG,
+    );
     d.text_center(if app.key_visible { "Hide" } else { "Show" }, show_k, &d.fmt_small, C_TEXT);
-    app.push_hit(show_k, Action::ToggleShowKey);
+    app.push_hit(show_k, 8.0, Action::ToggleShowKey);
 
-    let clr_k = rect_f(942.0, 142.0, right - 20.0, 180.0);
-    d.card(clr_k, 8.0, C_CARD_INNER, C_BORDER);
+    let clr_k = rect_f(944.0, 140.0, right - 20.0, 180.0);
+    d.card(
+        clr_k,
+        8.0,
+        if app.hover == Some(Action::ClearKey) { C_HOVER } else { C_CARD_INNER },
+        C_BORDER,
+    );
     d.text_center("Clear", clr_k, &d.fmt_small, C_TEXT_SEC);
-    app.push_hit(clr_k, Action::ClearKey);
+    app.push_hit(clr_k, 8.0, Action::ClearKey);
 
-    // Only show Ingest URL when Custom RTMP is chosen!
     if is_custom {
-        d.text_left("Custom Server URL", rect_f(left + 20.0, 198.0, 440.0, 216.0), &d.fmt_micro, C_TEXT_MUTED);
-        let url_box = rect_f(left + 20.0, 220.0, 816.0, 258.0);
-        d.card(url_box, 8.0, C_CARD_INNER, C_BORDER);
-        let cur_url = app.config.ingest_url(app.config.platform);
+        d.text_left("Custom server URL (type or paste)", rect_f(left + 20.0, 198.0, 440.0, 216.0), &d.fmt_micro, C_TEXT_MUTED);
+        let url_box = rect_f(left + 20.0, 220.0, 816.0, 260.0);
+        let url_editing = app.active_field == Some(TextField::IngestUrl);
+        let url_hov = app.hover == Some(Action::FocusField(TextField::IngestUrl));
+        d.card(
+            url_box,
+            8.0,
+            if url_editing { C_HOVER } else { C_CARD_INNER },
+            if url_editing {
+                C_TEXT
+            } else if url_hov {
+                C_BORDER_STRONG
+            } else {
+                C_BORDER
+            },
+        );
+        let cur_url = if url_editing {
+            app.url_buf.clone()
+        } else {
+            app.config.ingest_url(app.config.platform)
+        };
+        let url_caret = url_editing && (app.caret_tick / 2) % 2 == 0;
+        let url_disp = if url_caret {
+            format!("{cur_url}|")
+        } else {
+            cur_url
+        };
         d.text_left(
-            &cur_url,
+            &url_disp,
             rect_f(url_box.left + 12.0, url_box.top, url_box.right - 12.0, url_box.bottom),
             &d.fmt_small,
-            C_TEXT_SEC,
+            if url_editing { C_TEXT } else { C_TEXT_SEC },
         );
-        let paste_u = rect_f(826.0, 220.0, 916.0, 258.0);
-        d.card(paste_u, 8.0, C_ELEVATED, C_BORDER_STRONG);
+        app.push_hit(url_box, 8.0, Action::FocusField(TextField::IngestUrl));
+        let paste_u = rect_f(826.0, 220.0, 918.0, 260.0);
+        d.card(
+            paste_u,
+            8.0,
+            if app.hover == Some(Action::PasteUrl) { C_PRESSED } else { C_ELEVATED },
+            C_BORDER_STRONG,
+        );
         d.text_center("Paste URL", paste_u, &d.fmt_small, C_TEXT);
-        app.push_hit(paste_u, Action::PasteUrl);
+        app.push_hit(paste_u, 8.0, Action::PasteUrl);
 
-        let rst_u = rect_f(926.0, 220.0, right - 20.0, 258.0);
-        d.card(rst_u, 8.0, C_CARD_INNER, C_BORDER);
+        let rst_u = rect_f(928.0, 220.0, right - 20.0, 260.0);
+        d.card(
+            rst_u,
+            8.0,
+            if app.hover == Some(Action::ResetUrl) { C_HOVER } else { C_CARD_INNER },
+            C_BORDER,
+        );
         d.text_center("Reset", rst_u, &d.fmt_small, C_TEXT_SEC);
-        app.push_hit(rst_u, Action::ResetUrl);
+        app.push_hit(rst_u, 8.0, Action::ResetUrl);
     }
 
-    // Card 2: Video (3 clean dropdowns side by side!)
+    // Card 2: Video (3 clean dropdowns + detected GPU readout)
     let c2_top = c1_bot + 16.0;
-    let c2_bot = c2_top + 140.0;
+    let c2_bot = c2_top + 144.0;
     let c2 = rect_f(left, c2_top, right, c2_bot);
     d.card(c2, 12.0, C_CARD, C_BORDER);
     d.text_left(
         "Video",
-        rect_f(left + 20.0, c2_top + 14.0, left + 200.0, c2_top + 38.0),
+        rect_f(left + 20.0, c2_top + 14.0, left + 160.0, c2_top + 38.0),
         &d.fmt_card_title,
         C_TEXT,
     );
+    d.text_right(
+        &app.hardware.gpu_name,
+        rect_f(left + 200.0, c2_top + 16.0, right - 20.0, c2_top + 36.0),
+        &d.fmt_micro,
+        C_TEXT_MUTED,
+    );
 
     let col_w = (right - left - 68.0) / 3.0;
-    let dd_y0 = c2_top + 74.0;
-    let dd_y1 = dd_y0 + 38.0;
+    let dd_y0 = c2_top + 76.0;
+    let dd_y1 = dd_y0 + 40.0;
 
-    d.text_left("Quality", rect_f(left + 20.0, c2_top + 52.0, left + 20.0 + col_w, dd_y0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Quality", rect_f(left + 20.0, c2_top + 54.0, left + 20.0 + col_w, dd_y0), &d.fmt_micro, C_TEXT_MUTED);
     let quals: Vec<String> = QualityPreset::ALL.iter().map(|q| q.label().into()).collect();
     let q_sel = QualityPreset::ALL.iter().position(|&q| q == app.config.quality).unwrap_or(0);
     app.register_dropdown(
@@ -2205,10 +2800,11 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
         rect_f(left + 20.0, dd_y0, left + 20.0 + col_w, dd_y1),
         quals,
         q_sel,
+        false,
     );
 
     let x2 = left + 20.0 + col_w + 14.0;
-    d.text_left("Encoder", rect_f(x2, c2_top + 52.0, x2 + col_w, dd_y0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Encoder", rect_f(x2, c2_top + 54.0, x2 + col_w, dd_y0), &d.fmt_micro, C_TEXT_MUTED);
     let encs: Vec<String> = EncoderKind::ALL.iter().map(|e| e.label().into()).collect();
     let e_sel = EncoderKind::ALL.iter().position(|&e| e == app.config.encoder).unwrap_or(0);
     app.register_dropdown(
@@ -2217,10 +2813,11 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
         rect_f(x2, dd_y0, x2 + col_w, dd_y1),
         encs,
         e_sel,
+        false,
     );
 
     let x3 = x2 + col_w + 14.0;
-    d.text_left("Aspect Ratio", rect_f(x3, c2_top + 52.0, right - 20.0, dd_y0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Aspect ratio", rect_f(x3, c2_top + 54.0, right - 20.0, dd_y0), &d.fmt_micro, C_TEXT_MUTED);
     let asps: Vec<String> = AspectMode::ALL.iter().map(|a| a.label().into()).collect();
     let a_sel = AspectMode::ALL.iter().position(|&a| a == app.config.aspect_mode).unwrap_or(0);
     app.register_dropdown(
@@ -2229,11 +2826,12 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
         rect_f(x3, dd_y0, right - 20.0, dd_y1),
         asps,
         a_sel,
+        false,
     );
 
-    // Card 3: Preferences (clean 2x2 toggle grid, concise labels)
+    // Card 3: Preferences (clean 2x2 grid)
     let c3_top = c2_bot + 16.0;
-    let c3_bot = c3_top + 166.0;
+    let c3_bot = c3_top + 170.0;
     let c3 = rect_f(left, c3_top, right, c3_bot);
     d.card(c3, 12.0, C_CARD, C_BORDER);
     d.text_left(
@@ -2255,15 +2853,16 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
         let cy = (i / 2) as f32;
         let tr = rect_f(
             left + 20.0 + cx * (tw + 14.0),
-            c3_top + 52.0 + cy * 52.0,
+            c3_top + 54.0 + cy * 54.0,
             left + 20.0 + cx * (tw + 14.0) + tw,
-            c3_top + 94.0 + cy * 52.0,
+            c3_top + 98.0 + cy * 54.0,
         );
+        let hov = app.hover == Some(*act);
         d.card(
             tr,
             8.0,
-            if app.hover == Some(*act) { C_ELEVATED } else { C_CARD_INNER },
-            C_BORDER,
+            if hov { C_HOVER } else { C_CARD_INNER },
+            if hov { C_BORDER_STRONG } else { C_BORDER },
         );
         d.text_left(
             lbl,
@@ -2272,19 +2871,11 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
             C_TEXT,
         );
         d.toggle_switch(
-            rect_f(tr.right - 48.0, tr.top + 11.0, tr.right - 12.0, tr.top + 31.0),
+            rect_f(tr.right - 48.0, tr.top + 12.0, tr.right - 12.0, tr.top + 32.0),
             *on,
+            hov,
         );
-        app.push_hit(tr, *act);
-    }
-
-    if !app.status_note.is_empty() {
-        d.text_left(
-            &app.status_note,
-            rect_f(left + 4.0, c3_bot + 10.0, right, c3_bot + 30.0),
-            &d.fmt_micro,
-            C_GREEN,
-        );
+        app.push_hit(tr, 8.0, *act);
     }
 }
 
@@ -2298,6 +2889,7 @@ fn draw_mixer_strip(
     enabled: bool,
     vol_pct: u32,
     peak: f32,
+    slider_active: bool,
 ) -> (D2D_RECT_F, D2D_RECT_F) {
     d.text_left(
         label,
@@ -2314,9 +2906,9 @@ fn draw_mixer_strip(
 
     d.meter_bar(rect_f(left, top + 24.0, right, top + 29.0), peak, enabled);
 
-    let mute_rc = rect_f(right - 46.0, top + 38.0, right, top + 60.0);
-    let slider_rc = rect_f(left, top + 39.0, mute_rc.left - 12.0, top + 59.0);
-    d.slider(slider_rc, vol_pct.min(200) as f32 / 200.0, enabled);
+    let mute_rc = rect_f(right - 48.0, top + 38.0, right, top + 62.0);
+    let slider_rc = rect_f(left, top + 39.0, mute_rc.left - 12.0, top + 61.0);
+    d.slider(slider_rc, vol_pct.min(200) as f32 / 200.0, enabled, slider_active);
 
     d.badge_pill(
         mute_rc,
