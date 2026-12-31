@@ -1889,14 +1889,14 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
     let right = 1016.0;
 
     // 1. Hero Broadcast Monitor Card (Preview is the visual centerpiece!)
-    let pv = rect_f(left, 68.0, right, 392.0);
+    let pv = rect_f(left, 68.0, right, 404.0);
     d.card(pv, 12.0, C_CARD, C_BORDER);
 
-    // Inset cinema viewport with crisp 16:9 live feed (496 x 279)
-    let well = rect_f(pv.left + 16.0, pv.top + 16.0, pv.right - 16.0, pv.top + 312.0);
+    // Inset cinema viewport with crisp 16:9 live feed (448 x 252)
+    let well = rect_f(pv.left + 16.0, pv.top + 12.0, pv.right - 16.0, pv.top + 272.0);
     d.card(well, 10.0, C_CARD_INNER, C_BORDER);
 
-    let canvas = rect_f(372.0, well.top + 8.0, 868.0, well.top + 287.0);
+    let canvas = rect_f(396.0, well.top + 4.0, 844.0, well.top + 256.0);
     if app.config.preview_enabled {
         d.draw_preview(canvas);
         d.stroke_rounded(canvas, 4.0, C_BORDER, 1.0);
@@ -1943,9 +1943,9 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
     );
     app.push_hit(pv_pill, 12.0, Action::TogglePreview);
 
-    // Unified Broadcast Telemetry Strip along bottom of preview card (replaces noisy SaaS KPI boxes!)
-    let strip_y0 = pv.top + 324.0;
-    let strip_y1 = pv.bottom - 12.0;
+    // Unified Broadcast Telemetry Strip cleanly inside the bottom of the preview card
+    let strip_y0 = well.bottom + 10.0; // 350.0
+    let strip_y1 = pv.bottom - 10.0;   // 394.0 (44px tall)
     let seg_w = (right - left - 32.0) / 5.0;
     let fps_val = if app.engine.is_active() {
         format!("{:.1} fps", app.telemetry.fps)
@@ -1975,25 +1975,25 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
     for (i, (lbl, val, vcol)) in metrics.iter().enumerate() {
         let sx = pv.left + 16.0 + i as f32 * seg_w;
         if i > 0 {
-            d.line(sx, strip_y0 + 6.0, sx, strip_y1 - 4.0, C_BORDER, 1.0);
+            d.line(sx, strip_y0 + 4.0, sx, strip_y1 - 4.0, C_BORDER, 1.0);
         }
         d.text_left(
             lbl,
-            rect_f(sx + 12.0, strip_y0 + 2.0, sx + seg_w - 8.0, strip_y0 + 20.0),
+            rect_f(sx + 12.0, strip_y0, sx + seg_w - 8.0, strip_y0 + 16.0),
             &d.fmt_micro,
             C_TEXT_MUTED,
         );
         d.text_left(
             val,
-            rect_f(sx + 12.0, strip_y0 + 20.0, sx + seg_w - 8.0, strip_y1),
+            rect_f(sx + 12.0, strip_y0 + 18.0, sx + seg_w - 8.0, strip_y1),
             &d.fmt_metric,
             *vcol,
         );
     }
 
     // 2. Clean 2-Card Bottom Control Dock (Scene & Sources | Audio)
-    let b_y0 = 408.0;
-    let b_y1 = 640.0;
+    let b_y0 = 418.0;
+    let b_y1 = 646.0;
 
     let left_dock = rect_f(left, b_y0, 612.0, b_y1);
     d.card(left_dock, 12.0, C_CARD, C_BORDER);
@@ -2012,7 +2012,7 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
     app.register_dropdown(
         d,
         DropdownId::Scene,
-        rect_f(left_dock.left + 20.0, b_y0 + 48.0, left_dock.right - 20.0, b_y0 + 88.0),
+        rect_f(left_dock.left + 20.0, b_y0 + 46.0, left_dock.right - 20.0, b_y0 + 84.0),
         scene_names,
         scene_idx,
         false,
@@ -2030,9 +2030,9 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
         let row = (i / 2) as f32;
         let tr = rect_f(
             left_dock.left + 20.0 + col * (tile_w + 12.0),
-            b_y0 + 104.0 + row * 56.0,
+            b_y0 + 100.0 + row * 54.0,
             left_dock.left + 20.0 + col * (tile_w + 12.0) + tile_w,
-            b_y0 + 148.0 + row * 56.0,
+            b_y0 + 144.0 + row * 54.0,
         );
         let hov = app.hover == Some(Action::ToggleSource(i));
         let prs = app.pressed == Some(Action::ToggleSource(i));
