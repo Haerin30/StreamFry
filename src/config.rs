@@ -174,6 +174,48 @@ pub enum CaptureMode {
     Window,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SourceKind {
+    DisplayCapture,
+    WindowCapture,
+    WebcamPip,
+    PngOverlay,
+}
+
+impl SourceKind {
+    pub const ALL: [SourceKind; 4] = [
+        SourceKind::DisplayCapture,
+        SourceKind::WindowCapture,
+        SourceKind::WebcamPip,
+        SourceKind::PngOverlay,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceKind::DisplayCapture => "Display Capture",
+            SourceKind::WindowCapture => "Window Capture",
+            SourceKind::WebcamPip => "Webcam PiP",
+            SourceKind::PngOverlay => "PNG Overlay",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            SourceKind::DisplayCapture => "Zero-copy full monitor (fastest FPS)",
+            SourceKind::WindowCapture => "Capture a specific game or app window",
+            SourceKind::WebcamPip => "Camera picture-in-picture overlay",
+            SourceKind::PngOverlay => "Transparent logo or 16:9 stream frame",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceEntry {
+    pub kind: SourceKind,
+    pub visible: bool,
+    pub locked: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScenePreset {
     GameplayMaxFps,
@@ -294,6 +336,7 @@ pub struct AppConfig {
     pub encoder: EncoderKind,
     pub active_scene: ScenePreset,
     // Sources
+    pub sources: Vec<SourceEntry>,
     pub capture_mode: CaptureMode,
     pub display_index: u32,
     pub window_title: Option<String>,
@@ -334,6 +377,11 @@ impl Default for AppConfig {
             aspect_mode: AspectMode::CenterCrop16x9,
             encoder: EncoderKind::Auto,
             active_scene: ScenePreset::GameplayMaxFps,
+            sources: vec![SourceEntry {
+                kind: SourceKind::DisplayCapture,
+                visible: true,
+                locked: false,
+            }],
             capture_mode: CaptureMode::Display,
             display_index: 0,
             window_title: None,

@@ -534,6 +534,51 @@ impl D2dRenderer {
         self.line(cx - 4.0, cy + 0.2, cx - 1.2, cy + 3.2, col, 1.6);
         self.line(cx - 1.2, cy + 3.2, cx + 4.4, cy - 3.0, col, 1.6);
     }
+
+    /// Plus (+) icon for Add Source button
+    pub fn icon_plus(&self, cx: f32, cy: f32, col: D2D1_COLOR_F) {
+        self.line(cx - 4.5, cy, cx + 4.5, cy, col, 1.6);
+        self.line(cx, cy - 4.5, cx, cy + 4.5, col, 1.6);
+    }
+
+    /// Close (×) icon for modal headers
+    pub fn icon_close(&self, cx: f32, cy: f32, col: D2D1_COLOR_F) {
+        self.line(cx - 4.2, cy - 4.2, cx + 4.2, cy + 4.2, col, 1.5);
+        self.line(cx + 4.2, cy - 4.2, cx - 4.2, cy + 4.2, col, 1.5);
+    }
+
+    /// Padlock (locked / unlocked) icon matching Streamlabs hover toolbar
+    pub fn icon_lock(&self, x: f32, y: f32, locked: bool, col: D2D1_COLOR_F) {
+        self.stroke_rounded(rect_f(x + 2.0, y + 6.0, x + 11.5, y + 12.5), 1.8, col, 1.4);
+        let shackle_shift = if locked { 0.0 } else { -2.2 };
+        self.stroke_rounded(
+            rect_f(x + 4.0, y + 1.5 + shackle_shift, x + 9.5, y + 7.5 + shackle_shift),
+            2.6,
+            col,
+            1.4,
+        );
+        self.fill_circle(x + 6.75, y + 9.3, 1.2, col);
+    }
+
+    /// Eye (visible / hidden with slash) icon
+    pub fn icon_eye(&self, x: f32, y: f32, visible: bool, col: D2D1_COLOR_F) {
+        let cx = x + 6.75;
+        let cy = y + 6.75;
+        self.stroke_rounded(rect_f(x + 0.5, y + 3.0, x + 13.0, y + 10.5), 4.0, col, 1.4);
+        self.fill_circle(cx, cy, 2.0, col);
+        if !visible {
+            self.line(x + 1.5, y + 12.0, x + 12.0, y + 1.5, col, 1.5);
+        }
+    }
+
+    /// Trash can (delete source) icon
+    pub fn icon_trash(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
+        self.line(x + 1.5, y + 3.2, x + 12.0, y + 3.2, col, 1.4);
+        self.line(x + 4.8, y + 1.4, x + 8.7, y + 1.4, col, 1.4);
+        self.stroke_rounded(rect_f(x + 2.8, y + 3.5, x + 10.7, y + 12.5), 1.5, col, 1.3);
+        self.line(x + 5.5, y + 6.0, x + 5.5, y + 10.2, col, 1.2);
+        self.line(x + 8.0, y + 6.0, x + 8.0, y + 10.2, col, 1.2);
+    }
 }
 
 unsafe fn make_fmt(

@@ -10,12 +10,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN,
-    WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, SM_CXSCREEN,
+    SM_CYSCREEN, WS_EX_TOOLWINDOW,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -34,6 +35,17 @@ pub struct DisplayInfo {
 pub struct WindowInfo {
     pub hwnd: isize,
     pub title: String,
+    pub exe_name: String,
+}
+
+impl WindowInfo {
+    pub fn display_label(&self) -> String {
+        if self.exe_name.is_empty() {
+            self.title.clone()
+        } else {
+            format!("[{}]: {}", self.exe_name, self.title)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -298,9 +310,11 @@ pub fn list_capturable_windows(exclude_hwnd: HWND) -> Vec<WindowInfo> {
         {
             return BOOL(1);
         }
+        let exe_name = get_window_exe_name(hwnd);
         ctx.out.push(WindowInfo {
             hwnd: hwnd.0 as isize,
             title,
+            exe_name,
         });
         BOOL(1)
     }
@@ -312,8 +326,38 @@ pub fn list_capturable_windows(exclude_hwnd: HWND) -> Vec<WindowInfo> {
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
-    ctx.out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    ctx.out.sort_by(|a, b| a.display_label().to_lowercase().cmp(&b.display_label().to_lowercase()));
     ctx.out
+}
+
+unsafe fn get_window_exe_name(hwnd: HWND) -> String {
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return String::new();
+    }
+    let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        windows::core::PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+    if !ok || len == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    std::path::Path::new(&full)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 pub fn list_dshow_webcams(ffmpeg: &PathBuf) -> Vec<String> {

@@ -1,10 +1,10 @@
 use crate::audio::{list_microphones, AudioControls, AudioDevice};
 use crate::config::{
     build_publish_url, AppConfig, AspectMode, CaptureMode, EncoderKind, OverlayCorner, OverlaySize,
-    Platform, QualityPreset, ScenePreset,
+    Platform, QualityPreset, ScenePreset, SourceEntry, SourceKind,
 };
 use crate::d2d_theme::{
-    rect_f, D2dRenderer, C_AMBER, C_AMBER_BG, C_BG, C_BORDER, C_BORDER_STRONG, C_CARD,
+    rect_f, rgba, D2dRenderer, C_AMBER, C_AMBER_BG, C_BG, C_BORDER, C_BORDER_STRONG, C_CARD,
     C_CARD_INNER, C_ELEVATED, C_GREEN, C_GREEN_BG, C_HOVER, C_PRESSED, C_RED, C_RED_BG,
     C_RED_HOVER, C_SCRIM_PILL, C_SIDEBAR, C_TEXT, C_TEXT_DISABLED, C_TEXT_MUTED, C_TEXT_SEC,
     C_WHITE_BTN, C_WHITE_BTN_FG, C_WHITE_HOVER, C_WHITE_PRESS,
@@ -105,10 +105,17 @@ enum TextField {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Modal {
+    AddSource,
+    SourceSettings(SourceKind),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DropdownId {
     Scene,
     CaptureMode,
-    CaptureTarget,
+    DisplayTarget,
+    WindowTarget,
     WebcamDevice,
     WebcamCorner,
     WebcamSize,
@@ -130,7 +137,16 @@ enum Action {
     ToggleLive,
     ToggleDropdown(DropdownId),
     PickDropdown(DropdownId, usize),
-    ToggleSource(usize),
+    OpenAddSource,
+    CloseModal,
+    CloseModalScrim,
+    ModalNoop,
+    AddSourceKind(SourceKind),
+    SelectSourceRow(usize),
+    ToggleSourceLock(usize),
+    ToggleSourceVisible(usize),
+    RemoveSource(usize),
+    OpenSourceSettings(SourceKind),
     RefreshWindows,
     ToggleWebcam,
     ToggleImage,
@@ -215,6 +231,8 @@ impl Deferred {
                             if let Some(app) = b.as_mut() {
                                 app.config.image_overlay_path = Some(path);
                                 app.config.image_overlay_enabled = true;
+                                app.ensure_source_visible(SourceKind::PngOverlay);
+                                app.sync_flags_from_sources();
                                 let _ = app.config.save();
                                 app.update_preview_frame();
                                 app.notify("PNG overlay loaded", false);
@@ -251,6 +269,8 @@ struct App {
     icon_live: HICON,
     icon_test: HICON,
     tab: NavTab,
+    modal: Option<Modal>,
+    selected_source_idx: usize,
     open_dropdown: Option<DropdownId>,
     dropdown_scroll: usize,
     dropdown_kbd_idx: usize,
@@ -399,33 +419,112 @@ impl App {
         }
     }
 
+    fn ensure_source_visible(&mut self, kind: SourceKind) {
+        if let Some(entry) = self.config.sources.iter_mut().find(|s| s.kind == kind) {
+            entry.visible = true;
+        } else {
+            self.config.sources.push(SourceEntry {
+                kind,
+                visible: true,
+                locked: false,
+            });
+        }
+    }
+
+    fn sync_flags_from_sources(&mut self) {
+        let has_win = self
+            .config
+            .sources
+            .iter()
+            .any(|s| s.kind == SourceKind::WindowCapture && s.visible);
+        let has_disp = self
+            .config
+            .sources
+            .iter()
+            .any(|s| s.kind == SourceKind::DisplayCapture && s.visible);
+        if has_win && !has_disp {
+            self.config.capture_mode = CaptureMode::Window;
+        } else if has_disp && !has_win {
+            self.config.capture_mode = CaptureMode::Display;
+        }
+        self.config.webcam_enabled = self
+            .config
+            .sources
+            .iter()
+            .any(|s| s.kind == SourceKind::WebcamPip && s.visible);
+        self.config.image_overlay_enabled = self
+            .config
+            .sources
+            .iter()
+            .any(|s| s.kind == SourceKind::PngOverlay && s.visible)
+            && self.config.image_overlay_path.is_some();
+        if self.selected_source_idx >= self.config.sources.len() {
+            self.selected_source_idx = self.config.sources.len().saturating_sub(1);
+        }
+    }
+
     fn apply_scene(&mut self, scene: ScenePreset) {
         self.config.active_scene = scene;
         match scene {
             ScenePreset::GameplayMaxFps => {
                 self.config.capture_mode = CaptureMode::Display;
-                self.config.webcam_enabled = false;
-                self.config.image_overlay_enabled = false;
+                self.config.sources = vec![SourceEntry {
+                    kind: SourceKind::DisplayCapture,
+                    visible: true,
+                    locked: false,
+                }];
             }
             ScenePreset::GameplayWebcam => {
                 self.config.capture_mode = CaptureMode::Display;
-                self.config.webcam_enabled = true;
-                self.config.image_overlay_enabled = false;
+                self.config.sources = vec![
+                    SourceEntry {
+                        kind: SourceKind::DisplayCapture,
+                        visible: true,
+                        locked: false,
+                    },
+                    SourceEntry {
+                        kind: SourceKind::WebcamPip,
+                        visible: true,
+                        locked: false,
+                    },
+                ];
             }
             ScenePreset::FullStudio => {
                 self.config.capture_mode = CaptureMode::Display;
-                self.config.webcam_enabled = true;
+                let mut list = vec![
+                    SourceEntry {
+                        kind: SourceKind::DisplayCapture,
+                        visible: true,
+                        locked: false,
+                    },
+                    SourceEntry {
+                        kind: SourceKind::WebcamPip,
+                        visible: true,
+                        locked: false,
+                    },
+                ];
                 if self.config.image_overlay_path.is_some() {
-                    self.config.image_overlay_enabled = true;
+                    list.push(SourceEntry {
+                        kind: SourceKind::PngOverlay,
+                        visible: true,
+                        locked: false,
+                    });
                 }
+                self.config.sources = list;
             }
             ScenePreset::WindowFocus => {
                 self.config.capture_mode = CaptureMode::Window;
                 if self.config.window_title.is_none() {
                     self.config.window_title = self.windows.first().map(|w| w.title.clone());
                 }
+                self.config.sources = vec![SourceEntry {
+                    kind: SourceKind::WindowCapture,
+                    visible: true,
+                    locked: false,
+                }];
             }
         }
+        self.sync_flags_from_sources();
         let _ = self.config.save();
         self.update_preview_frame();
         self.notify(format!("Scene: {}", scene.label()), false);
@@ -842,8 +941,8 @@ unsafe extern "system" fn wnd_proc(
                             let h = app.hit_test(dx, dy);
                             cursor_kind = match h {
                                 Some(Action::FocusField(_)) => 2,
+                                Some(Action::CloseModalScrim) | Some(Action::ModalNoop) | None => 0,
                                 Some(_) => 1,
-                                None => 0,
                             };
                             if app.hover != h {
                                 app.hover = h;
@@ -1010,6 +1109,9 @@ unsafe extern "system" fn wnd_proc(
                             if app.open_dropdown.is_some() {
                                 app.open_dropdown = None;
                                 out.repaint = true;
+                            } else if app.modal.is_some() {
+                                app.modal = None;
+                                out.repaint = true;
                             } else if app.focused.is_some() {
                                 app.focused = None;
                                 out.repaint = true;
@@ -1083,6 +1185,34 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
 
+            out.apply(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let px = (lparam.0 & 0xFFFF) as i16 as i32;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut out = Deferred::default();
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        let (dx, dy) = app.px_to_dip(px, py);
+                        if let Some(Action::SelectSourceRow(idx)) = app.hit_test(dx, dy) {
+                            if let Some(entry) = app.config.sources.get(idx) {
+                                let kind = entry.kind;
+                                let mut dummy = false;
+                                handle_action(
+                                    hwnd,
+                                    app,
+                                    Action::OpenSourceSettings(kind),
+                                    dx,
+                                    &mut out,
+                                    &mut dummy,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
             out.apply(hwnd);
             LRESULT(0)
         }
@@ -1183,10 +1313,9 @@ unsafe extern "system" fn wnd_proc(
                 APP.with(|c| {
                     if let Ok(mut b) = c.try_borrow_mut() {
                         if let Some(app) = b.as_mut() {
-                            if app.config.preview_enabled
-                                && !app.in_tray
-                                && app.tab == NavTab::Studio
-                            {
+                            let show_preview = app.tab == NavTab::Studio
+                                || matches!(app.modal, Some(Modal::SourceSettings(_)));
+                            if app.config.preview_enabled && !app.in_tray && show_preview {
                                 app.update_preview_frame();
                                 paint = true;
                             }
@@ -1372,6 +1501,30 @@ unsafe fn init_app(hwnd: HWND) {
     if config.webcam_name.is_none() {
         config.webcam_name = hardware.webcams.first().cloned();
     }
+    if config.sources.is_empty() {
+        config.sources.push(SourceEntry {
+            kind: match config.capture_mode {
+                CaptureMode::Display => SourceKind::DisplayCapture,
+                CaptureMode::Window => SourceKind::WindowCapture,
+            },
+            visible: true,
+            locked: false,
+        });
+        if config.webcam_enabled {
+            config.sources.push(SourceEntry {
+                kind: SourceKind::WebcamPip,
+                visible: true,
+                locked: false,
+            });
+        }
+        if config.image_overlay_enabled {
+            config.sources.push(SourceEntry {
+                kind: SourceKind::PngOverlay,
+                visible: true,
+                locked: false,
+            });
+        }
+    }
 
     let audio_controls = Arc::new(AudioControls::new(
         config.game_audio_enabled,
@@ -1413,6 +1566,8 @@ unsafe fn init_app(hwnd: HWND) {
         icon_live,
         icon_test,
         tab: NavTab::Studio,
+        modal: None,
+        selected_source_idx: 0,
         open_dropdown: None,
         dropdown_scroll: 0,
         dropdown_kbd_idx: 0,
@@ -1465,7 +1620,7 @@ fn handle_action(
             if app.open_dropdown == Some(id) {
                 app.open_dropdown = None;
             } else {
-                if id == DropdownId::CaptureTarget && app.config.capture_mode == CaptureMode::Window {
+                if id == DropdownId::WindowTarget {
                     app.windows = list_capturable_windows(hwnd);
                 }
                 app.dropdown_scroll = 0;
@@ -1484,23 +1639,27 @@ fn handle_action(
                 }
                 DropdownId::CaptureMode => {
                     app.config.capture_mode = if idx == 0 {
+                        app.ensure_source_visible(SourceKind::DisplayCapture);
                         CaptureMode::Display
                     } else {
                         app.windows = list_capturable_windows(hwnd);
                         if app.config.window_title.is_none() {
                             app.config.window_title = app.windows.first().map(|w| w.title.clone());
                         }
+                        app.ensure_source_visible(SourceKind::WindowCapture);
                         CaptureMode::Window
                     };
                 }
-                DropdownId::CaptureTarget => match app.config.capture_mode {
-                    CaptureMode::Display => app.config.display_index = idx as u32,
-                    CaptureMode::Window => {
-                        if let Some(w) = app.windows.get(idx) {
-                            app.config.window_title = Some(w.title.clone());
-                        }
+                DropdownId::DisplayTarget => {
+                    app.config.display_index = idx as u32;
+                    app.config.capture_mode = CaptureMode::Display;
+                }
+                DropdownId::WindowTarget => {
+                    if let Some(w) = app.windows.get(idx) {
+                        app.config.window_title = Some(w.title.clone());
+                        app.config.capture_mode = CaptureMode::Window;
                     }
-                },
+                }
                 DropdownId::WebcamDevice => {
                     if let Some(cam) = app.hardware.webcams.get(idx) {
                         app.config.webcam_name = Some(cam.clone());
@@ -1543,9 +1702,179 @@ fn handle_action(
             app.update_preview_frame();
             out.repaint = true;
         }
+        Action::OpenAddSource => {
+            app.modal = Some(Modal::AddSource);
+            app.open_dropdown = None;
+            out.repaint = true;
+        }
+        Action::CloseModal | Action::CloseModalScrim => {
+            app.modal = None;
+            app.open_dropdown = None;
+            out.repaint = true;
+        }
+        Action::ModalNoop => {
+            out.repaint = true;
+        }
+        Action::AddSourceKind(kind) => {
+            let already = app.config.sources.iter().position(|s| s.kind == kind);
+            let idx = if let Some(pos) = already {
+                app.config.sources[pos].visible = true;
+                pos
+            } else {
+                app.config.sources.push(SourceEntry {
+                    kind,
+                    visible: true,
+                    locked: false,
+                });
+                app.config.sources.len() - 1
+            };
+            app.selected_source_idx = idx;
+            match kind {
+                SourceKind::DisplayCapture => {
+                    app.config.capture_mode = CaptureMode::Display;
+                }
+                SourceKind::WindowCapture => {
+                    app.config.capture_mode = CaptureMode::Window;
+                    app.windows = list_capturable_windows(hwnd);
+                    let valid = app
+                        .config
+                        .window_title
+                        .as_deref()
+                        .map(|t| app.windows.iter().any(|w| w.title == t))
+                        .unwrap_or(false);
+                    if !valid {
+                        app.config.window_title = app.windows.first().map(|w| w.title.clone());
+                    }
+                }
+                SourceKind::WebcamPip => {
+                    app.config.webcam_enabled = true;
+                }
+                SourceKind::PngOverlay => {
+                    if app.config.image_overlay_path.is_some() {
+                        app.config.image_overlay_enabled = true;
+                    }
+                }
+            }
+            app.sync_flags_from_sources();
+            let _ = app.config.save();
+            app.update_preview_frame();
+            app.modal = Some(Modal::SourceSettings(kind));
+            app.notify(
+                if already.is_some() {
+                    format!("Opened {} settings", kind.label())
+                } else {
+                    format!("Added {}", kind.label())
+                },
+                false,
+            );
+            out.repaint = true;
+        }
+        Action::SelectSourceRow(idx) => {
+            if let Some(entry) = app.config.sources.get(idx) {
+                app.selected_source_idx = idx;
+                match entry.kind {
+                    SourceKind::DisplayCapture if entry.visible => {
+                        app.config.capture_mode = CaptureMode::Display;
+                        let _ = app.config.save();
+                        app.update_preview_frame();
+                    }
+                    SourceKind::WindowCapture if entry.visible => {
+                        app.config.capture_mode = CaptureMode::Window;
+                        let _ = app.config.save();
+                        app.update_preview_frame();
+                    }
+                    _ => {}
+                }
+            }
+            out.repaint = true;
+        }
+        Action::ToggleSourceLock(idx) => {
+            if let Some(entry) = app.config.sources.get_mut(idx) {
+                entry.locked = !entry.locked;
+                let msg = if entry.locked {
+                    format!("{} locked", entry.kind.label())
+                } else {
+                    format!("{} unlocked", entry.kind.label())
+                };
+                let _ = app.config.save();
+                app.notify(msg, false);
+            }
+            out.repaint = true;
+        }
+        Action::ToggleSourceVisible(idx) => {
+            if let Some(entry) = app.config.sources.get_mut(idx) {
+                if entry.locked {
+                    app.notify("Unlock source first to change visibility", true);
+                } else {
+                    entry.visible = !entry.visible;
+                    let kind = entry.kind;
+                    let vis = entry.visible;
+                    if vis {
+                        match kind {
+                            SourceKind::DisplayCapture => {
+                                app.config.capture_mode = CaptureMode::Display;
+                            }
+                            SourceKind::WindowCapture => {
+                                app.config.capture_mode = CaptureMode::Window;
+                                app.windows = list_capturable_windows(hwnd);
+                                if app.config.window_title.is_none() {
+                                    app.config.window_title =
+                                        app.windows.first().map(|w| w.title.clone());
+                                }
+                            }
+                            SourceKind::PngOverlay => {
+                                if app.config.image_overlay_path.is_none() {
+                                    out.browse_png = true;
+                                }
+                            }
+                            SourceKind::WebcamPip => {}
+                        }
+                    }
+                    app.sync_flags_from_sources();
+                    let _ = app.config.save();
+                    app.update_preview_frame();
+                }
+            }
+            out.repaint = true;
+        }
+        Action::RemoveSource(idx) => {
+            if let Some(entry) = app.config.sources.get(idx).cloned() {
+                if entry.locked {
+                    app.notify("Unlock source first to delete", true);
+                } else {
+                    app.config.sources.remove(idx);
+                    app.sync_flags_from_sources();
+                    let _ = app.config.save();
+                    app.update_preview_frame();
+                    app.notify(format!("Removed {}", entry.kind.label()), false);
+                }
+            }
+            out.repaint = true;
+        }
+        Action::OpenSourceSettings(kind) => {
+            if kind == SourceKind::WindowCapture {
+                app.windows = list_capturable_windows(hwnd);
+                let valid = app
+                    .config
+                    .window_title
+                    .as_deref()
+                    .map(|t| app.windows.iter().any(|w| w.title == t))
+                    .unwrap_or(false);
+                if !valid {
+                    app.config.window_title = app.windows.first().map(|w| w.title.clone());
+                }
+                app.config.capture_mode = CaptureMode::Window;
+            } else if kind == SourceKind::DisplayCapture {
+                app.config.capture_mode = CaptureMode::Display;
+            }
+            app.update_preview_frame();
+            app.modal = Some(Modal::SourceSettings(kind));
+            out.repaint = true;
+        }
         Action::Nav(tab) => {
             app.commit_active_field();
             app.active_field = None;
+            app.modal = None;
             app.tab = tab;
             app.focused = None;
             if tab == NavTab::Sources {
@@ -1574,40 +1903,6 @@ fn handle_action(
         }
         Action::ToggleRec => app.toggle_rec(out),
         Action::ToggleLive => app.toggle_live(false, out),
-        Action::ToggleSource(idx) => {
-            match idx {
-                0 => app.config.capture_mode = CaptureMode::Display,
-                1 => {
-                    app.config.capture_mode = CaptureMode::Window;
-                    app.windows = list_capturable_windows(hwnd);
-                    let valid = app
-                        .config
-                        .window_title
-                        .as_deref()
-                        .map(|t| app.windows.iter().any(|w| w.title == t))
-                        .unwrap_or(false);
-                    if !valid {
-                        app.config.window_title = app.windows.first().map(|w| w.title.clone());
-                    }
-                    // Open the Target picker right away so the user can pick which window!
-                    app.dropdown_scroll = 0;
-                    app.dropdown_kbd_idx = 0;
-                    app.open_dropdown = Some(DropdownId::CaptureTarget);
-                }
-                2 => app.config.webcam_enabled = !app.config.webcam_enabled,
-                3 => {
-                    if app.config.image_overlay_path.is_none() {
-                        out.browse_png = true;
-                    } else {
-                        app.config.image_overlay_enabled = !app.config.image_overlay_enabled;
-                    }
-                }
-                _ => {}
-            }
-            let _ = app.config.save();
-            app.update_preview_frame();
-            out.repaint = true;
-        }
         Action::RefreshWindows => {
             app.windows = list_capturable_windows(hwnd);
             app.notify(format!("Found {} open windows", app.windows.len()), false);
@@ -1615,6 +1910,16 @@ fn handle_action(
         }
         Action::ToggleWebcam => {
             app.config.webcam_enabled = !app.config.webcam_enabled;
+            if app.config.webcam_enabled {
+                app.ensure_source_visible(SourceKind::WebcamPip);
+            } else if let Some(s) = app
+                .config
+                .sources
+                .iter_mut()
+                .find(|s| s.kind == SourceKind::WebcamPip)
+            {
+                s.visible = false;
+            }
             let _ = app.config.save();
             app.update_preview_frame();
             out.repaint = true;
@@ -1624,6 +1929,16 @@ fn handle_action(
                 out.browse_png = true;
             } else {
                 app.config.image_overlay_enabled = !app.config.image_overlay_enabled;
+                if app.config.image_overlay_enabled {
+                    app.ensure_source_visible(SourceKind::PngOverlay);
+                } else if let Some(s) = app
+                    .config
+                    .sources
+                    .iter_mut()
+                    .find(|s| s.kind == SourceKind::PngOverlay)
+                {
+                    s.visible = false;
+                }
                 let _ = app.config.save();
                 app.update_preview_frame();
                 out.repaint = true;
@@ -1773,6 +2088,13 @@ unsafe fn paint_d2d(hwnd: HWND) {
             NavTab::Settings => draw_settings_page(app, d),
         }
 
+        // Modal overlay (Add Source / Settings for Source) blocks background hits cleanly
+        if let Some(modal) = app.modal {
+            app.hits.clear();
+            app.pending_menu = None;
+            draw_modal_overlay(app, d, modal);
+        }
+
         // Crisp 2px WCAG 2.2 focus ring for keyboard navigation
         if let Some(f_act) = app.focused {
             if let Some(hit) = app.hits.iter().find(|h| h.action == f_act) {
@@ -1780,7 +2102,7 @@ unsafe fn paint_d2d(hwnd: HWND) {
             }
         }
 
-        // Floating dropdown popover on top of all content
+        // Floating dropdown popover on top of all content & modals
         if let Some(menu) = app.pending_menu.take() {
             draw_dropdown_popover(app, d, &menu);
         }
@@ -1794,6 +2116,487 @@ unsafe fn paint_d2d(hwnd: HWND) {
     });
 
     let _ = EndPaint(hwnd, &ps);
+}
+
+fn draw_source_kind_icon(
+    d: &D2dRenderer,
+    kind: SourceKind,
+    x: f32,
+    y: f32,
+    col: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+) {
+    match kind {
+        SourceKind::DisplayCapture => d.icon_monitor(x, y, col),
+        SourceKind::WindowCapture => d.icon_window(x, y, col),
+        SourceKind::WebcamPip => d.icon_camera(x, y, col),
+        SourceKind::PngOverlay => d.icon_image(x, y, col),
+    }
+}
+
+fn source_row_detail(app: &App, kind: SourceKind) -> String {
+    match kind {
+        SourceKind::DisplayCapture => app.hardware.display_by_index(app.config.display_index).name,
+        SourceKind::WindowCapture => {
+            if let Some(title) = app.config.window_title.as_deref() {
+                if let Some(w) = app.windows.iter().find(|w| w.title == title) {
+                    w.display_label()
+                } else {
+                    title.to_string()
+                }
+            } else {
+                "Select window".into()
+            }
+        }
+        SourceKind::WebcamPip => app
+            .config
+            .webcam_name
+            .clone()
+            .unwrap_or_else(|| "No camera".into()),
+        SourceKind::PngOverlay => app
+            .config
+            .image_overlay_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "No PNG".into()),
+    }
+}
+
+fn draw_modal_overlay(app: &mut App, d: &D2dRenderer, modal: Modal) {
+    // Dark modal scrim covering the whole window
+    let full = rect_f(0.0, 0.0, CLIENT_W, CLIENT_H);
+    d.fill_rect(full, rgba(0x00, 0x00, 0x00, 0.68));
+    app.hits.push(HitItem {
+        rc: full,
+        radius: 0.0,
+        action: Action::CloseModalScrim,
+        focusable: false,
+    });
+
+    match modal {
+        Modal::AddSource => draw_add_source_modal(app, d),
+        Modal::SourceSettings(kind) => draw_source_settings_modal(app, d, kind),
+    }
+}
+
+fn draw_add_source_modal(app: &mut App, d: &D2dRenderer) {
+    let m = rect_f(230.0, 148.0, 810.0, 516.0);
+    d.popover_shadow(m, 14.0);
+    d.card(m, 14.0, C_CARD, C_BORDER_STRONG);
+    app.hits.push(HitItem {
+        rc: m,
+        radius: 14.0,
+        action: Action::ModalNoop,
+        focusable: false,
+    });
+
+    // Header
+    d.text_left(
+        "Add Source",
+        rect_f(m.left + 24.0, m.top + 14.0, m.left + 320.0, m.top + 38.0),
+        &d.fmt_card_title,
+        C_TEXT,
+    );
+    d.text_left(
+        "Choose a capture or overlay source to add to your scene",
+        rect_f(m.left + 24.0, m.top + 36.0, m.right - 72.0, m.top + 54.0),
+        &d.fmt_micro,
+        C_TEXT_MUTED,
+    );
+    let close_rc = rect_f(m.right - 46.0, m.top + 16.0, m.right - 18.0, m.top + 44.0);
+    let close_hov = app.hover == Some(Action::CloseModal);
+    if close_hov {
+        d.fill_rounded(close_rc, 7.0, C_ELEVATED);
+    }
+    d.icon_close(
+        (close_rc.left + close_rc.right) * 0.5,
+        (close_rc.top + close_rc.bottom) * 0.5,
+        if close_hov { C_TEXT } else { C_TEXT_SEC },
+    );
+    app.push_hit(close_rc, 7.0, Action::CloseModal);
+
+    d.line(m.left, m.top + 62.0, m.right, m.top + 62.0, C_BORDER, 1.0);
+
+    d.text_left(
+        "Capture & Overlay Sources",
+        rect_f(m.left + 24.0, m.top + 74.0, m.left + 300.0, m.top + 92.0),
+        &d.fmt_micro,
+        C_TEXT_MUTED,
+    );
+
+    let card_w = 258.0;
+    let card_h = 86.0;
+    let gap_x = 16.0;
+    let gap_y = 14.0;
+    for (i, kind) in SourceKind::ALL.iter().copied().enumerate() {
+        let col = (i % 2) as f32;
+        let row = (i / 2) as f32;
+        let x0 = m.left + 24.0 + col * (card_w + gap_x);
+        let y0 = m.top + 100.0 + row * (card_h + gap_y);
+        let rc = rect_f(x0, y0, x0 + card_w, y0 + card_h);
+
+        let added = app.config.sources.iter().any(|s| s.kind == kind);
+        let hov = app.hover == Some(Action::AddSourceKind(kind));
+        let prs = app.pressed == Some(Action::AddSourceKind(kind));
+
+        d.card(
+            rc,
+            10.0,
+            if prs {
+                C_PRESSED
+            } else if hov {
+                C_ELEVATED
+            } else {
+                C_CARD_INNER
+            },
+            if hov { C_TEXT_SEC } else { C_BORDER },
+        );
+
+        let ibox = rect_f(rc.left + 14.0, rc.top + 14.0, rc.left + 46.0, rc.top + 46.0);
+        d.card(ibox, 8.0, C_CARD, C_BORDER);
+        draw_source_kind_icon(
+            d,
+            kind,
+            ibox.left + 9.25,
+            ibox.top + 9.25,
+            if hov || added { C_TEXT } else { C_TEXT_SEC },
+        );
+
+        d.text_left(
+            kind.label(),
+            rect_f(rc.left + 58.0, rc.top + 16.0, rc.right - 68.0, rc.top + 42.0),
+            &d.fmt_body_med,
+            C_TEXT,
+        );
+        if added {
+            d.badge_pill(
+                rect_f(rc.right - 64.0, rc.top + 19.0, rc.right - 12.0, rc.top + 39.0),
+                "Added",
+                C_GREEN_BG,
+                C_GREEN,
+                None,
+            );
+        }
+        d.text_left(
+            kind.description(),
+            rect_f(rc.left + 14.0, rc.top + 54.0, rc.right - 14.0, rc.bottom - 10.0),
+            &d.fmt_micro,
+            C_TEXT_MUTED,
+        );
+        app.push_hit(rc, 10.0, Action::AddSourceKind(kind));
+    }
+
+    // Footer
+    d.line(m.left, m.bottom - 58.0, m.right, m.bottom - 58.0, C_BORDER, 1.0);
+    d.text_left(
+        "Hover any source in Studio to lock, hide, delete, or open settings",
+        rect_f(m.left + 24.0, m.bottom - 44.0, m.right - 120.0, m.bottom - 14.0),
+        &d.fmt_micro,
+        C_TEXT_MUTED,
+    );
+    let done_rc = rect_f(m.right - 104.0, m.bottom - 44.0, m.right - 24.0, m.bottom - 12.0);
+    d.card(
+        done_rc,
+        8.0,
+        if app.hover == Some(Action::CloseModal) { C_ELEVATED } else { C_CARD_INNER },
+        C_BORDER_STRONG,
+    );
+    d.text_center("Close", done_rc, &d.fmt_small_med, C_TEXT);
+    app.push_hit(done_rc, 8.0, Action::CloseModal);
+}
+
+fn draw_source_settings_modal(app: &mut App, d: &D2dRenderer, kind: SourceKind) {
+    let m = rect_f(230.0, 74.0, 810.0, 590.0);
+    d.popover_shadow(m, 14.0);
+    d.card(m, 14.0, C_CARD, C_BORDER_STRONG);
+    app.hits.push(HitItem {
+        rc: m,
+        radius: 14.0,
+        action: Action::ModalNoop,
+        focusable: false,
+    });
+
+    // Header
+    draw_source_kind_icon(d, kind, m.left + 22.0, m.top + 20.0, C_TEXT);
+    d.text_left(
+        &format!("Settings for {}", kind.label()),
+        rect_f(m.left + 46.0, m.top + 12.0, m.right - 64.0, m.top + 42.0),
+        &d.fmt_card_title,
+        C_TEXT,
+    );
+    let close_rc = rect_f(m.right - 46.0, m.top + 13.0, m.right - 18.0, m.top + 41.0);
+    let close_hov = app.hover == Some(Action::CloseModal);
+    if close_hov {
+        d.fill_rounded(close_rc, 7.0, C_ELEVATED);
+    }
+    d.icon_close(
+        (close_rc.left + close_rc.right) * 0.5,
+        (close_rc.top + close_rc.bottom) * 0.5,
+        if close_hov { C_TEXT } else { C_TEXT_SEC },
+    );
+    app.push_hit(close_rc, 7.0, Action::CloseModal);
+    d.line(m.left, m.top + 52.0, m.right, m.top + 52.0, C_BORDER, 1.0);
+
+    // Live 16:9 mini preview (320 x 180) centered in inset well
+    let well = rect_f(m.left + 24.0, m.top + 66.0, m.right - 24.0, m.top + 262.0);
+    d.card(well, 10.0, C_CARD_INNER, C_BORDER);
+    let mini = rect_f(360.0, well.top + 8.0, 680.0, well.top + 188.0);
+    if app.config.preview_enabled {
+        d.draw_preview(mini);
+        d.stroke_rounded(mini, 4.0, C_BORDER, 1.0);
+    } else {
+        d.text_center("Preview paused", well, &d.fmt_small, C_TEXT_MUTED);
+    }
+
+    // Two-column property sheet (right-aligned label | crisp control)
+    let lbl_l = m.left + 20.0;
+    let lbl_r = m.left + 150.0;
+    let ctl_l = m.left + 166.0;
+    let ctl_r = m.right - 24.0;
+    let r1_y = m.top + 280.0;
+    let r2_y = r1_y + 52.0;
+    let r3_y = r2_y + 52.0;
+
+    match kind {
+        SourceKind::WindowCapture => {
+            d.text_right("Window", rect_f(lbl_l, r1_y, lbl_r, r1_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let win_items: Vec<String> = if app.windows.is_empty() {
+                vec!["No open windows found".into()]
+            } else {
+                app.windows.iter().map(|w| w.display_label()).collect()
+            };
+            let win_sel = app
+                .config
+                .window_title
+                .as_deref()
+                .and_then(|t| app.windows.iter().position(|w| w.title == t))
+                .unwrap_or(0);
+            app.register_dropdown(
+                d,
+                DropdownId::WindowTarget,
+                rect_f(ctl_l, r1_y, ctl_r - 82.0, r1_y + 38.0),
+                win_items,
+                win_sel,
+                false,
+            );
+            let ref_rc = rect_f(ctl_r - 74.0, r1_y, ctl_r, r1_y + 38.0);
+            d.card(
+                ref_rc,
+                8.0,
+                if app.hover == Some(Action::RefreshWindows) { C_ELEVATED } else { C_CARD_INNER },
+                C_BORDER_STRONG,
+            );
+            d.text_center("Refresh", ref_rc, &d.fmt_small_med, C_TEXT);
+            app.push_hit(ref_rc, 8.0, Action::RefreshWindows);
+
+            d.text_right("Capture Cursor", rect_f(lbl_l, r2_y, lbl_r, r2_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let cur_rc = rect_f(ctl_l, r2_y, ctl_r, r2_y + 38.0);
+            let cur_hov = app.hover == Some(Action::ToggleCursor);
+            d.card(cur_rc, 8.0, if cur_hov { C_HOVER } else { C_CARD_INNER }, C_BORDER);
+            d.text_left(
+                "Show mouse cursor in captured window",
+                rect_f(cur_rc.left + 12.0, cur_rc.top, cur_rc.right - 56.0, cur_rc.bottom),
+                &d.fmt_small,
+                C_TEXT_SEC,
+            );
+            d.toggle_switch(
+                rect_f(cur_rc.right - 48.0, cur_rc.top + 9.0, cur_rc.right - 12.0, cur_rc.top + 29.0),
+                app.config.draw_mouse,
+                cur_hov,
+            );
+            app.push_hit(cur_rc, 8.0, Action::ToggleCursor);
+
+            d.text_left(
+                "Tip: Game audio is mixed automatically via WASAPI Loopback.",
+                rect_f(ctl_l, r3_y, ctl_r, r3_y + 34.0),
+                &d.fmt_micro,
+                C_TEXT_MUTED,
+            );
+        }
+        SourceKind::DisplayCapture => {
+            d.text_right("Display", rect_f(lbl_l, r1_y, lbl_r, r1_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let disps: Vec<String> = app.hardware.displays.iter().map(|x| x.name.clone()).collect();
+            let d_sel = (app.config.display_index as usize).min(disps.len().saturating_sub(1));
+            app.register_dropdown(
+                d,
+                DropdownId::DisplayTarget,
+                rect_f(ctl_l, r1_y, ctl_r, r1_y + 38.0),
+                disps,
+                d_sel,
+                false,
+            );
+
+            d.text_right("Aspect Ratio", rect_f(lbl_l, r2_y, lbl_r, r2_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let asps: Vec<String> = AspectMode::ALL.iter().map(|a| a.label().into()).collect();
+            let a_sel = AspectMode::ALL
+                .iter()
+                .position(|&a| a == app.config.aspect_mode)
+                .unwrap_or(0);
+            app.register_dropdown(
+                d,
+                DropdownId::Aspect,
+                rect_f(ctl_l, r2_y, ctl_r, r2_y + 38.0),
+                asps,
+                a_sel,
+                false,
+            );
+
+            d.text_right("Capture Cursor", rect_f(lbl_l, r3_y, lbl_r, r3_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let cur_rc = rect_f(ctl_l, r3_y, ctl_r, r3_y + 38.0);
+            let cur_hov = app.hover == Some(Action::ToggleCursor);
+            d.card(cur_rc, 8.0, if cur_hov { C_HOVER } else { C_CARD_INNER }, C_BORDER);
+            d.text_left(
+                "Show mouse cursor on captured monitor",
+                rect_f(cur_rc.left + 12.0, cur_rc.top, cur_rc.right - 56.0, cur_rc.bottom),
+                &d.fmt_small,
+                C_TEXT_SEC,
+            );
+            d.toggle_switch(
+                rect_f(cur_rc.right - 48.0, cur_rc.top + 9.0, cur_rc.right - 12.0, cur_rc.top + 29.0),
+                app.config.draw_mouse,
+                cur_hov,
+            );
+            app.push_hit(cur_rc, 8.0, Action::ToggleCursor);
+        }
+        SourceKind::WebcamPip => {
+            d.text_right("Camera", rect_f(lbl_l, r1_y, lbl_r, r1_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let cams = if app.hardware.webcams.is_empty() {
+                vec!["No webcam detected".into()]
+            } else {
+                app.hardware.webcams.clone()
+            };
+            let cam_sel = app
+                .config
+                .webcam_name
+                .as_deref()
+                .and_then(|n| app.hardware.webcams.iter().position(|c| c == n))
+                .unwrap_or(0);
+            app.register_dropdown(
+                d,
+                DropdownId::WebcamDevice,
+                rect_f(ctl_l, r1_y, ctl_r, r1_y + 38.0),
+                cams,
+                cam_sel,
+                false,
+            );
+
+            d.text_right("Placement", rect_f(lbl_l, r2_y, lbl_r, r2_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let corners: Vec<String> = OverlayCorner::PIP_CORNERS
+                .iter()
+                .map(|c| c.label().into())
+                .collect();
+            let c_sel = OverlayCorner::PIP_CORNERS
+                .iter()
+                .position(|&c| c == app.config.webcam_corner)
+                .unwrap_or(0);
+            app.register_dropdown(
+                d,
+                DropdownId::WebcamCorner,
+                rect_f(ctl_l, r2_y, ctl_r, r2_y + 38.0),
+                corners,
+                c_sel,
+                false,
+            );
+
+            d.text_right("Size", rect_f(lbl_l, r3_y, lbl_r, r3_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let sizes: Vec<String> = OverlaySize::ALL.iter().map(|s| s.label().into()).collect();
+            let s_sel = OverlaySize::ALL
+                .iter()
+                .position(|&s| s == app.config.webcam_size)
+                .unwrap_or(1);
+            app.register_dropdown(
+                d,
+                DropdownId::WebcamSize,
+                rect_f(ctl_l, r3_y, ctl_r, r3_y + 38.0),
+                sizes,
+                s_sel,
+                false,
+            );
+        }
+        SourceKind::PngOverlay => {
+            d.text_right("Image File", rect_f(lbl_l, r1_y, lbl_r, r1_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let file_rc = rect_f(ctl_l, r1_y, ctl_r - 166.0, r1_y + 38.0);
+            d.card(file_rc, 8.0, C_CARD_INNER, C_BORDER);
+            let file_lbl = source_row_detail(app, SourceKind::PngOverlay);
+            d.text_left(
+                &file_lbl,
+                rect_f(file_rc.left + 12.0, file_rc.top, file_rc.right - 12.0, file_rc.bottom),
+                &d.fmt_small,
+                if app.config.image_overlay_path.is_some() { C_TEXT } else { C_TEXT_MUTED },
+            );
+            let br_rc = rect_f(ctl_r - 158.0, r1_y, ctl_r - 70.0, r1_y + 38.0);
+            d.fill_rounded(
+                br_rc,
+                8.0,
+                if app.hover == Some(Action::BrowsePng) { C_WHITE_HOVER } else { C_WHITE_BTN },
+            );
+            d.text_center("Browse", br_rc, &d.fmt_small_med, C_WHITE_BTN_FG);
+            app.push_hit(br_rc, 8.0, Action::BrowsePng);
+
+            let cl_rc = rect_f(ctl_r - 62.0, r1_y, ctl_r, r1_y + 38.0);
+            d.card(
+                cl_rc,
+                8.0,
+                if app.hover == Some(Action::ClearPng) { C_HOVER } else { C_CARD_INNER },
+                C_BORDER,
+            );
+            d.text_center("Clear", cl_rc, &d.fmt_small, C_TEXT_SEC);
+            app.push_hit(cl_rc, 8.0, Action::ClearPng);
+
+            d.text_right("Position", rect_f(lbl_l, r2_y, lbl_r, r2_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let modes: Vec<String> = OverlayCorner::IMAGE_MODES
+                .iter()
+                .map(|c| c.label().into())
+                .collect();
+            let m_sel = OverlayCorner::IMAGE_MODES
+                .iter()
+                .position(|&c| c == app.config.image_overlay_corner)
+                .unwrap_or(0);
+            app.register_dropdown(
+                d,
+                DropdownId::ImageCorner,
+                rect_f(ctl_l, r2_y, ctl_r, r2_y + 38.0),
+                modes,
+                m_sel,
+                false,
+            );
+
+            d.text_right("Size", rect_f(lbl_l, r3_y, lbl_r, r3_y + 38.0), &d.fmt_small, C_TEXT_SEC);
+            let sizes: Vec<String> = OverlaySize::ALL.iter().map(|s| s.label().into()).collect();
+            let s_sel = OverlaySize::ALL
+                .iter()
+                .position(|&s| s == app.config.image_overlay_size)
+                .unwrap_or(0);
+            app.register_dropdown(
+                d,
+                DropdownId::ImageSize,
+                rect_f(ctl_l, r3_y, ctl_r, r3_y + 38.0),
+                sizes,
+                s_sel,
+                false,
+            );
+        }
+    }
+
+    // Footer
+    d.line(m.left, m.bottom - 62.0, m.right, m.bottom - 62.0, C_BORDER, 1.0);
+    d.text_left(
+        "Changes apply live to preview & broadcast",
+        rect_f(m.left + 24.0, m.bottom - 48.0, m.right - 130.0, m.bottom - 14.0),
+        &d.fmt_micro,
+        C_TEXT_MUTED,
+    );
+    let done_rc = rect_f(m.right - 116.0, m.bottom - 48.0, m.right - 24.0, m.bottom - 14.0);
+    let done_bg = if app.pressed == Some(Action::CloseModal) {
+        C_WHITE_PRESS
+    } else if app.hover == Some(Action::CloseModal) {
+        C_WHITE_HOVER
+    } else {
+        C_WHITE_BTN
+    };
+    d.fill_rounded(done_rc, 8.0, done_bg);
+    d.text_center("Done", done_rc, &d.fmt_small_med, C_WHITE_BTN_FG);
+    app.push_hit(done_rc, 8.0, Action::CloseModal);
 }
 
 fn draw_toast(d: &D2dRenderer, toast: &ToastMsg) {
@@ -1831,8 +2634,8 @@ fn draw_dropdown_popover(app: &mut App, d: &D2dRenderer, menu: &OpenMenuSpec) {
     } else {
         (menu.anchor.top - 6.0 - menu_h).max(12.0)
     };
-    let min_w = if menu.id == DropdownId::CaptureTarget {
-        320.0
+    let min_w = if matches!(menu.id, DropdownId::WindowTarget | DropdownId::DisplayTarget) {
+        340.0
     } else {
         0.0
     };
@@ -2194,128 +2997,223 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
         );
     }
 
-    // 2. Clean 2-Card Bottom Control Dock (Scene & Sources | Audio)
+    // 2. Clean 2-Card Bottom Control Dock (Sources | Audio)
     let b_y0 = 418.0;
     let b_y1 = 646.0;
 
     let left_dock = rect_f(left, b_y0, 612.0, b_y1);
     d.card(left_dock, 12.0, C_CARD, C_BORDER);
     d.text_left(
-        "Scene & Sources",
-        rect_f(left_dock.left + 20.0, b_y0 + 14.0, left_dock.left + 200.0, b_y0 + 36.0),
+        "Sources",
+        rect_f(left_dock.left + 18.0, b_y0 + 12.0, left_dock.left + 94.0, b_y0 + 38.0),
         &d.fmt_card_title,
         C_TEXT,
     );
 
+    // Compact "+ Add" button right beside Sources header (Streamlabs-style)
+    let add_rc = rect_f(left_dock.left + 94.0, b_y0 + 13.0, left_dock.left + 158.0, b_y0 + 37.0);
+    let add_hov = app.hover == Some(Action::OpenAddSource);
+    let add_prs = app.pressed == Some(Action::OpenAddSource);
+    d.card(
+        add_rc,
+        12.0,
+        if add_prs {
+            C_PRESSED
+        } else if add_hov {
+            C_ELEVATED
+        } else {
+            C_CARD_INNER
+        },
+        if add_hov { C_TEXT_SEC } else { C_BORDER_STRONG },
+    );
+    d.icon_plus(add_rc.left + 15.0, (add_rc.top + add_rc.bottom) * 0.5, C_TEXT);
+    d.text_left(
+        "Add",
+        rect_f(add_rc.left + 26.0, add_rc.top, add_rc.right - 8.0, add_rc.bottom),
+        &d.fmt_micro,
+        C_TEXT,
+    );
+    app.push_hit(add_rc, 12.0, Action::OpenAddSource);
+
+    // Compact Scene dropdown on top-right of Sources header
     let scene_names: Vec<String> = ScenePreset::ALL.iter().map(|s| s.label().into()).collect();
     let scene_idx = ScenePreset::ALL
         .iter()
         .position(|&s| s == app.config.active_scene)
         .unwrap_or(0);
-    let dd_w = (left_dock.right - left_dock.left - 50.0) / 2.0;
     app.register_dropdown(
         d,
         DropdownId::Scene,
         rect_f(
-            left_dock.left + 20.0,
-            b_y0 + 46.0,
-            left_dock.left + 20.0 + dd_w,
-            b_y0 + 84.0,
+            left_dock.right - 188.0,
+            b_y0 + 11.0,
+            left_dock.right - 16.0,
+            b_y0 + 39.0,
         ),
         scene_names,
         scene_idx,
         false,
     );
 
-    // Direct Target picker right on Studio (pick Display OR any open Window without leaving Studio!)
-    let (studio_targets, studio_t_sel) = match app.config.capture_mode {
-        CaptureMode::Display => {
-            let items: Vec<String> = app.hardware.displays.iter().map(|x| x.name.clone()).collect();
-            let sel = (app.config.display_index as usize).min(items.len().saturating_sub(1));
-            (items, sel)
-        }
-        CaptureMode::Window => {
-            let items: Vec<String> = if app.windows.is_empty() {
-                vec!["No open windows".into()]
-            } else {
-                app.windows.iter().map(|w| w.title.clone()).collect()
-            };
-            let sel = app
-                .config
-                .window_title
-                .as_deref()
-                .and_then(|t| app.windows.iter().position(|w| w.title == t))
-                .unwrap_or(0);
-            (items, sel)
-        }
-    };
-    app.register_dropdown(
-        d,
-        DropdownId::CaptureTarget,
-        rect_f(
-            left_dock.left + 30.0 + dd_w,
-            b_y0 + 46.0,
-            left_dock.right - 20.0,
-            b_y0 + 84.0,
-        ),
-        studio_targets,
-        studio_t_sel,
-        false,
+    // Inset Sources list container
+    let list_rc = rect_f(
+        left_dock.left + 14.0,
+        b_y0 + 48.0,
+        left_dock.right - 14.0,
+        b_y1 - 14.0,
     );
+    d.card(list_rc, 8.0, C_CARD_INNER, C_BORDER);
 
-    let src_tiles = [
-        (app.config.capture_mode == CaptureMode::Display, "Display"),
-        (app.config.capture_mode == CaptureMode::Window, "Window"),
-        (app.config.webcam_enabled, "Webcam"),
-        (app.config.image_overlay_enabled, "PNG Overlay"),
-    ];
-    let tile_w = (left_dock.right - left_dock.left - 52.0) / 2.0;
-    for (i, (on, label)) in src_tiles.iter().enumerate() {
-        let col = (i % 2) as f32;
-        let row = (i / 2) as f32;
-        let tr = rect_f(
-            left_dock.left + 20.0 + col * (tile_w + 12.0),
-            b_y0 + 100.0 + row * 54.0,
-            left_dock.left + 20.0 + col * (tile_w + 12.0) + tile_w,
-            b_y0 + 144.0 + row * 54.0,
+    if app.config.sources.is_empty() {
+        d.text_center(
+            "No sources — click + Add to capture gameplay",
+            list_rc,
+            &d.fmt_small,
+            C_TEXT_MUTED,
         );
-        let hov = app.hover == Some(Action::ToggleSource(i));
-        let prs = app.pressed == Some(Action::ToggleSource(i));
-        d.card(
-            tr,
-            8.0,
-            if prs {
-                C_PRESSED
-            } else if *on {
-                C_ELEVATED
-            } else if hov {
-                C_HOVER
+    } else {
+        let sources_snapshot = app.config.sources.clone();
+        for (i, entry) in sources_snapshot.iter().enumerate().take(4) {
+            let ry = list_rc.top + 5.0 + i as f32 * 39.0;
+            let row_rc = rect_f(list_rc.left + 6.0, ry, list_rc.right - 6.0, ry + 35.0);
+            let row_hovered = match app.hover {
+                Some(Action::SelectSourceRow(idx))
+                | Some(Action::ToggleSourceLock(idx))
+                | Some(Action::ToggleSourceVisible(idx))
+                | Some(Action::RemoveSource(idx)) => idx == i,
+                Some(Action::OpenSourceSettings(k)) => k == entry.kind,
+                _ => false,
+            };
+            let is_selected = i == app.selected_source_idx;
+
+            if row_hovered {
+                d.card(row_rc, 7.0, C_ELEVATED, C_BORDER_STRONG);
+            } else if is_selected {
+                d.card(row_rc, 7.0, C_HOVER, C_BORDER);
+            }
+
+            let icol = if entry.visible {
+                if row_hovered || is_selected { C_TEXT } else { C_TEXT_SEC }
             } else {
-                C_CARD_INNER
-            },
-            if *on { C_BORDER_STRONG } else { C_BORDER },
-        );
-        let icol = if *on { C_TEXT } else { C_TEXT_MUTED };
-        let iy = (tr.top + tr.bottom) * 0.5 - 6.75;
-        match i {
-            0 => d.icon_monitor(tr.left + 12.0, iy, icol),
-            1 => d.icon_window(tr.left + 12.0, iy, icol),
-            2 => d.icon_camera(tr.left + 12.0, iy, icol),
-            _ => d.icon_image(tr.left + 12.0, iy, icol),
+                C_TEXT_DISABLED
+            };
+            let iy = (row_rc.top + row_rc.bottom) * 0.5 - 6.75;
+            draw_source_kind_icon(d, entry.kind, row_rc.left + 11.0, iy, icol);
+
+            let label_right = if row_hovered {
+                row_rc.right - 120.0
+            } else {
+                row_rc.left + 158.0
+            };
+            d.text_left(
+                entry.kind.label(),
+                rect_f(row_rc.left + 32.0, row_rc.top, label_right, row_rc.bottom),
+                if entry.visible { &d.fmt_small_med } else { &d.fmt_small },
+                if entry.visible { C_TEXT } else { C_TEXT_MUTED },
+            );
+
+            // Push base row hit first (so individual icon buttons override it on top)
+            app.push_hit(row_rc, 7.0, Action::SelectSourceRow(i));
+
+            // 4 Streamlabs-style action icons on the right: Lock, Eye, Trash, Settings Gear
+            let btn_s = 24.0;
+            let btn_gap = 4.0;
+            let gear_x = row_rc.right - 6.0 - btn_s;
+            let trash_x = gear_x - btn_gap - btn_s;
+            let eye_x = trash_x - btn_gap - btn_s;
+            let lock_x = eye_x - btn_gap - btn_s;
+            let by = (row_rc.top + row_rc.bottom - btn_s) * 0.5;
+
+            let lock_rc = rect_f(lock_x, by, lock_x + btn_s, by + btn_s);
+            let eye_rc = rect_f(eye_x, by, eye_x + btn_s, by + btn_s);
+            let trash_rc = rect_f(trash_x, by, trash_x + btn_s, by + btn_s);
+            let gear_rc = rect_f(gear_x, by, gear_x + btn_s, by + btn_s);
+
+            if row_hovered {
+                let lock_hov = app.hover == Some(Action::ToggleSourceLock(i));
+                if lock_hov {
+                    d.fill_rounded(lock_rc, 5.0, C_PRESSED);
+                }
+                d.icon_lock(
+                    lock_rc.left + 5.2,
+                    lock_rc.top + 5.2,
+                    entry.locked,
+                    if entry.locked {
+                        C_AMBER
+                    } else if lock_hov {
+                        C_TEXT
+                    } else {
+                        C_TEXT_SEC
+                    },
+                );
+
+                let eye_hov = app.hover == Some(Action::ToggleSourceVisible(i));
+                if eye_hov {
+                    d.fill_rounded(eye_rc, 5.0, C_PRESSED);
+                }
+                d.icon_eye(
+                    eye_rc.left + 5.2,
+                    eye_rc.top + 5.2,
+                    entry.visible,
+                    if !entry.visible {
+                        C_TEXT_MUTED
+                    } else if eye_hov {
+                        C_TEXT
+                    } else {
+                        C_TEXT_SEC
+                    },
+                );
+
+                let trash_hov = app.hover == Some(Action::RemoveSource(i));
+                if trash_hov && !entry.locked {
+                    d.fill_rounded(trash_rc, 5.0, C_RED_BG);
+                }
+                d.icon_trash(
+                    trash_rc.left + 5.2,
+                    trash_rc.top + 5.2,
+                    if entry.locked {
+                        C_TEXT_DISABLED
+                    } else if trash_hov {
+                        C_RED
+                    } else {
+                        C_TEXT_SEC
+                    },
+                );
+
+                let gear_hov = app.hover == Some(Action::OpenSourceSettings(entry.kind));
+                if gear_hov {
+                    d.fill_rounded(gear_rc, 5.0, C_PRESSED);
+                }
+                d.icon_gear(
+                    gear_rc.left + 5.2,
+                    gear_rc.top + 5.2,
+                    if gear_hov { C_TEXT } else { C_TEXT_SEC },
+                );
+
+                app.push_hit(lock_rc, 5.0, Action::ToggleSourceLock(i));
+                app.push_hit(eye_rc, 5.0, Action::ToggleSourceVisible(i));
+                app.push_hit(trash_rc, 5.0, Action::RemoveSource(i));
+                app.push_hit(gear_rc, 5.0, Action::OpenSourceSettings(entry.kind));
+            } else {
+                // Unhovered: show concise live target detail + subtle locked/hidden badges
+                let mut detail_right = row_rc.right - 10.0;
+                if !entry.visible {
+                    d.icon_eye(row_rc.right - 22.0, iy, false, C_TEXT_DISABLED);
+                    detail_right -= 22.0;
+                }
+                if entry.locked {
+                    d.icon_lock(detail_right - 16.0, iy, true, C_AMBER);
+                    detail_right -= 20.0;
+                }
+                let detail = source_row_detail(app, entry.kind);
+                d.text_right(
+                    &detail,
+                    rect_f(row_rc.left + 150.0, row_rc.top, detail_right, row_rc.bottom),
+                    &d.fmt_micro,
+                    if entry.visible { C_TEXT_MUTED } else { C_TEXT_DISABLED },
+                );
+            }
         }
-        d.text_left(
-            label,
-            rect_f(tr.left + 34.0, tr.top, tr.right - 26.0, tr.bottom),
-            if *on { &d.fmt_small_med } else { &d.fmt_small },
-            if *on { C_TEXT } else { C_TEXT_SEC },
-        );
-        d.fill_circle(
-            tr.right - 14.0,
-            (tr.top + tr.bottom) * 0.5,
-            3.5,
-            if *on { C_GREEN } else { C_BORDER_STRONG },
-        );
-        app.push_hit(tr, 8.0, Action::ToggleSource(i));
     }
 
     // Right Dock: Audio
@@ -2386,17 +3284,17 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
     );
 
     d.text_left("Target", rect_f(496.0, 118.0, 880.0, 136.0), &d.fmt_micro, C_TEXT_MUTED);
-    let (targets, t_sel) = match app.config.capture_mode {
+    let (target_dd, targets, t_sel) = match app.config.capture_mode {
         CaptureMode::Display => {
             let items: Vec<String> = app.hardware.displays.iter().map(|x| x.name.clone()).collect();
             let sel = (app.config.display_index as usize).min(items.len().saturating_sub(1));
-            (items, sel)
+            (DropdownId::DisplayTarget, items, sel)
         }
         CaptureMode::Window => {
             let items: Vec<String> = if app.windows.is_empty() {
                 vec!["No windows found".into()]
             } else {
-                app.windows.iter().map(|w| w.title.clone()).collect()
+                app.windows.iter().map(|w| w.display_label()).collect()
             };
             let sel = app
                 .config
@@ -2404,12 +3302,12 @@ fn draw_sources_page(app: &mut App, d: &D2dRenderer) {
                 .as_deref()
                 .and_then(|t| app.windows.iter().position(|w| w.title == t))
                 .unwrap_or(0);
-            (items, sel)
+            (DropdownId::WindowTarget, items, sel)
         }
     };
     app.register_dropdown(
         d,
-        DropdownId::CaptureTarget,
+        target_dd,
         rect_f(496.0, 140.0, 896.0, 180.0),
         targets,
         t_sel,
