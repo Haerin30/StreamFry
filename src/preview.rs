@@ -149,6 +149,13 @@ impl PreviewSurface {
         }
     }
 
+    pub fn bgra_pixels(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(self.pixels, (PREVIEW_W * PREVIEW_H * 4) as usize)
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn blit_to(&self, dst_hdc: HDC, dst_rc: RECT) {
         unsafe {
             let w = (dst_rc.right - dst_rc.left).max(1);

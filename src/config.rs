@@ -56,10 +56,6 @@ impl Platform {
     pub fn from_index(idx: usize) -> Self {
         Self::ALL.get(idx).copied().unwrap_or(Platform::YouTube)
     }
-
-    pub fn to_index(self) -> usize {
-        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,10 +109,6 @@ impl QualityPreset {
     pub fn from_index(idx: usize) -> Self {
         Self::ALL.get(idx).copied().unwrap_or(QualityPreset::P720_60)
     }
-
-    pub fn to_index(self) -> usize {
-        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,10 +132,6 @@ impl AspectMode {
             .get(idx)
             .copied()
             .unwrap_or(AspectMode::CenterCrop16x9)
-    }
-
-    pub fn to_index(self) -> usize {
-        Self::ALL.iter().position(|&a| a == self).unwrap_or(0)
     }
 }
 
@@ -178,10 +166,6 @@ impl EncoderKind {
     pub fn from_index(idx: usize) -> Self {
         Self::ALL.get(idx).copied().unwrap_or(EncoderKind::Auto)
     }
-
-    pub fn to_index(self) -> usize {
-        Self::ALL.iter().position(|&e| e == self).unwrap_or(0)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,25 +197,6 @@ impl ScenePreset {
             ScenePreset::FullStudio => "Full Studio Overlay",
             ScenePreset::WindowFocus => "Window Focus",
         }
-    }
-}
-
-impl CaptureMode {
-    pub const ALL: [CaptureMode; 2] = [CaptureMode::Display, CaptureMode::Window];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            CaptureMode::Display => "Display / Monitor (Zero-Copy GPU)",
-            CaptureMode::Window => "Specific Window Capture",
-        }
-    }
-
-    pub fn from_index(idx: usize) -> Self {
-        Self::ALL.get(idx).copied().unwrap_or(CaptureMode::Display)
-    }
-
-    pub fn to_index(self) -> usize {
-        Self::ALL.iter().position(|&c| c == self).unwrap_or(0)
     }
 }
 
@@ -277,25 +242,11 @@ impl OverlayCorner {
             .unwrap_or(OverlayCorner::BottomRight)
     }
 
-    pub fn to_pip_index(self) -> usize {
-        Self::PIP_CORNERS
-            .iter()
-            .position(|&c| c == self)
-            .unwrap_or(0)
-    }
-
     pub fn from_image_index(idx: usize) -> Self {
         Self::IMAGE_MODES
             .get(idx)
             .copied()
             .unwrap_or(OverlayCorner::TopLeft)
-    }
-
-    pub fn to_image_index(self) -> usize {
-        Self::IMAGE_MODES
-            .iter()
-            .position(|&c| c == self)
-            .unwrap_or(0)
     }
 }
 
@@ -328,10 +279,6 @@ impl OverlaySize {
 
     pub fn from_index(idx: usize) -> Self {
         Self::ALL.get(idx).copied().unwrap_or(OverlaySize::Medium)
-    }
-
-    pub fn to_index(self) -> usize {
-        Self::ALL.iter().position(|&s| s == self).unwrap_or(1)
     }
 }
 

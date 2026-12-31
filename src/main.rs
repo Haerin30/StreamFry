@@ -2,7 +2,7 @@
 
 mod audio;
 mod config;
-mod dialogs;
+mod d2d_theme;
 mod hardware;
 mod preview;
 mod streamer;
