@@ -3,6 +3,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_DESC1};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -251,7 +252,18 @@ pub fn list_capturable_windows(exclude_hwnd: HWND) -> Vec<WindowInfo> {
         if hwnd.0 as isize == ctx.exclude {
             return BOOL(1);
         }
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        // Skip invisible DWM-cloaked UWP/system background windows
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
             return BOOL(1);
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -262,12 +274,15 @@ pub fn list_capturable_windows(exclude_hwnd: HWND) -> Vec<WindowInfo> {
         if len <= 0 {
             return BOOL(1);
         }
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_err()
-            || (rc.right - rc.left) < 120
-            || (rc.bottom - rc.top) < 80
-        {
-            return BOOL(1);
+        let iconic = IsIconic(hwnd).as_bool();
+        if !iconic {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_err()
+                || (rc.right - rc.left) < 120
+                || (rc.bottom - rc.top) < 80
+            {
+                return BOOL(1);
+            }
         }
         let mut buf = vec![0u16; (len + 1) as usize];
         let copied = GetWindowTextW(hwnd, &mut buf);
@@ -277,6 +292,8 @@ pub fn list_capturable_windows(exclude_hwnd: HWND) -> Vec<WindowInfo> {
         if title.is_empty()
             || title == "Program Manager"
             || title == "Windows Input Experience"
+            || title == "Default IME"
+            || title == "MSCTFIME UI"
             || title.starts_with("StreamFry")
         {
             return BOOL(1);

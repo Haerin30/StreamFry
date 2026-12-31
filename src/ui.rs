@@ -81,7 +81,7 @@ const PREVIEW_INTERVAL_MS: u32 = 90;
 const HOTKEY_LIVE: i32 = 1;
 const HOTKEY_MIC: i32 = 2;
 const SIZE_MINIMIZED: usize = 1;
-const MAX_VISIBLE_DROPDOWN_ROWS: usize = 7;
+const MAX_VISIBLE_DROPDOWN_ROWS: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -1579,10 +1579,20 @@ fn handle_action(
                 0 => app.config.capture_mode = CaptureMode::Display,
                 1 => {
                     app.config.capture_mode = CaptureMode::Window;
-                    if app.config.window_title.is_none() {
-                        app.windows = list_capturable_windows(hwnd);
+                    app.windows = list_capturable_windows(hwnd);
+                    let valid = app
+                        .config
+                        .window_title
+                        .as_deref()
+                        .map(|t| app.windows.iter().any(|w| w.title == t))
+                        .unwrap_or(false);
+                    if !valid {
                         app.config.window_title = app.windows.first().map(|w| w.title.clone());
                     }
+                    // Open the Target picker right away so the user can pick which window!
+                    app.dropdown_scroll = 0;
+                    app.dropdown_kbd_idx = 0;
+                    app.open_dropdown = Some(DropdownId::CaptureTarget);
                 }
                 2 => app.config.webcam_enabled = !app.config.webcam_enabled,
                 3 => {
@@ -1821,7 +1831,17 @@ fn draw_dropdown_popover(app: &mut App, d: &D2dRenderer, menu: &OpenMenuSpec) {
     } else {
         (menu.anchor.top - 6.0 - menu_h).max(12.0)
     };
-    let box_rc = rect_f(menu.anchor.left, top, menu.anchor.right, top + menu_h);
+    let min_w = if menu.id == DropdownId::CaptureTarget {
+        320.0
+    } else {
+        0.0
+    };
+    let anchor_w = (menu.anchor.right - menu.anchor.left).max(min_w);
+    let mut left = menu.anchor.left;
+    if left + anchor_w > CLIENT_W - 16.0 {
+        left = (CLIENT_W - 16.0 - anchor_w).max(SIDEBAR_W + 12.0);
+    }
+    let box_rc = rect_f(left, top, left + anchor_w, top + menu_h);
 
     d.popover_shadow(box_rc, 10.0);
     d.card(box_rc, 10.0, C_ELEVATED, C_BORDER_STRONG);
@@ -1839,7 +1859,7 @@ fn draw_dropdown_popover(app: &mut App, d: &D2dRenderer, menu: &OpenMenuSpec) {
     {
         let offset = (vis_i - scroll) as f32;
         let ry = box_rc.top + pad + offset * row_h;
-        let row = rect_f(box_rc.left + 6.0, ry, box_rc.right - 6.0, ry + row_h - 2.0);
+        let row = rect_f(box_rc.left + 6.0, ry, box_rc.right - 10.0, ry + row_h - 2.0);
         let sel = vis_i == menu.selected;
         let hov = app.hover == Some(Action::PickDropdown(menu.id, vis_i))
             || app.dropdown_kbd_idx == vis_i;
@@ -1858,6 +1878,20 @@ fn draw_dropdown_popover(app: &mut App, d: &D2dRenderer, menu: &OpenMenuSpec) {
             d.icon_check(row.right - 14.0, (row.top + row.bottom) * 0.5, C_GREEN);
         }
         app.push_hit(row, 6.0, Action::PickDropdown(menu.id, vis_i));
+    }
+
+    // Sleek scrollbar indicator when more items exist (e.g., many open windows)
+    if total > MAX_VISIBLE_DROPDOWN_ROWS {
+        let track_top = box_rc.top + pad + 2.0;
+        let track_h = (menu_h - pad * 2.0 - 4.0).max(20.0);
+        let thumb_h = (track_h * (MAX_VISIBLE_DROPDOWN_ROWS as f32 / total as f32)).max(18.0);
+        let max_s = (total - MAX_VISIBLE_DROPDOWN_ROWS) as f32;
+        let thumb_y = track_top + (track_h - thumb_h) * (scroll as f32 / max_s);
+        d.fill_rounded(
+            rect_f(box_rc.right - 5.0, thumb_y, box_rc.right - 2.0, thumb_y + thumb_h),
+            1.5,
+            C_TEXT_MUTED,
+        );
     }
 }
 
@@ -2178,12 +2212,54 @@ fn draw_studio_page(app: &mut App, d: &D2dRenderer) {
         .iter()
         .position(|&s| s == app.config.active_scene)
         .unwrap_or(0);
+    let dd_w = (left_dock.right - left_dock.left - 50.0) / 2.0;
     app.register_dropdown(
         d,
         DropdownId::Scene,
-        rect_f(left_dock.left + 20.0, b_y0 + 46.0, left_dock.right - 20.0, b_y0 + 84.0),
+        rect_f(
+            left_dock.left + 20.0,
+            b_y0 + 46.0,
+            left_dock.left + 20.0 + dd_w,
+            b_y0 + 84.0,
+        ),
         scene_names,
         scene_idx,
+        false,
+    );
+
+    // Direct Target picker right on Studio (pick Display OR any open Window without leaving Studio!)
+    let (studio_targets, studio_t_sel) = match app.config.capture_mode {
+        CaptureMode::Display => {
+            let items: Vec<String> = app.hardware.displays.iter().map(|x| x.name.clone()).collect();
+            let sel = (app.config.display_index as usize).min(items.len().saturating_sub(1));
+            (items, sel)
+        }
+        CaptureMode::Window => {
+            let items: Vec<String> = if app.windows.is_empty() {
+                vec!["No open windows".into()]
+            } else {
+                app.windows.iter().map(|w| w.title.clone()).collect()
+            };
+            let sel = app
+                .config
+                .window_title
+                .as_deref()
+                .and_then(|t| app.windows.iter().position(|w| w.title == t))
+                .unwrap_or(0);
+            (items, sel)
+        }
+    };
+    app.register_dropdown(
+        d,
+        DropdownId::CaptureTarget,
+        rect_f(
+            left_dock.left + 30.0 + dd_w,
+            b_y0 + 46.0,
+            left_dock.right - 20.0,
+            b_y0 + 84.0,
+        ),
+        studio_targets,
+        studio_t_sel,
         false,
     );
 

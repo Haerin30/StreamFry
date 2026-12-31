@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     DT_VCENTER, HALFTONE, HDC, HFONT, HGDIOBJ, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 
 pub const PREVIEW_W: i32 = 480;
 pub const PREVIEW_H: i32 = 270;
@@ -108,9 +108,25 @@ impl PreviewSurface {
             FillRect(self.mem_dc, &full, clear_brush);
             let _ = DeleteObject(HGDIOBJ(clear_brush.0));
 
-            let captured = match params.capture_mode {
-                CaptureMode::Display => self.capture_display(params.display, params.aspect_mode),
-                CaptureMode::Window => self.capture_window(params.window_hwnd),
+            let (captured, empty_hint) = match params.capture_mode {
+                CaptureMode::Display => (
+                    self.capture_display(params.display, params.aspect_mode),
+                    "Display capture unavailable",
+                ),
+                CaptureMode::Window => {
+                    let minimized = params
+                        .window_hwnd
+                        .map(|h| IsIconic(HWND(h as *mut _)).as_bool())
+                        .unwrap_or(false);
+                    if minimized {
+                        (false, "Selected window is minimized — restore it to preview")
+                    } else {
+                        (
+                            self.capture_window(params.window_hwnd),
+                            "Select an open window from the Target dropdown",
+                        )
+                    }
+                }
             };
 
             if !captured {
@@ -118,7 +134,7 @@ impl PreviewSurface {
                 SetTextColor(self.mem_dc, COLORREF(0x00B8_A394));
                 let _ = SelectObject(self.mem_dc, HGDIOBJ(label_font.0));
                 let mut rc = full;
-                let mut msg = to_wide("Select an active Window or Display source");
+                let mut msg = to_wide(empty_hint);
                 DrawTextW(
                     self.mem_dc,
                     &mut msg,
