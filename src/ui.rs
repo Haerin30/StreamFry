@@ -39,8 +39,8 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_F9, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F10, VK_F9, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -52,12 +52,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
     RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO,
-    IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_VISIBLE,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -96,6 +96,12 @@ enum DragTarget {
     None,
     GameSlider,
     MicSlider,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextField {
+    StreamKey,
+    IngestUrl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +144,7 @@ enum Action {
     PasteKey,
     ToggleShowKey,
     ClearKey,
+    FocusField(TextField),
     PasteUrl,
     ResetUrl,
     ToggleBeep,
@@ -265,6 +272,10 @@ struct App {
     game_slider_rc: D2D_RECT_F,
     mic_slider_rc: D2D_RECT_F,
     key_visible: bool,
+    active_field: Option<TextField>,
+    key_buf: String,
+    url_buf: String,
+    caret_tick: u32,
     toast: Option<ToastMsg>,
     in_tray: bool,
     tray_added: bool,
@@ -294,6 +305,27 @@ impl App {
             is_error,
             expires: Instant::now() + Duration::from_millis(2800),
         });
+    }
+
+    fn sync_text_buffers(&mut self) {
+        let p = self.config.platform;
+        self.key_buf = self.config.get_stream_key(p);
+        self.url_buf = self.config.ingest_url(p);
+    }
+
+    fn commit_active_field(&mut self) {
+        let p = self.config.platform;
+        match self.active_field {
+            Some(TextField::StreamKey) => {
+                self.config.set_stream_key(p, &self.key_buf);
+                let _ = self.config.save();
+            }
+            Some(TextField::IngestUrl) => {
+                self.config.set_ingest_url(p, self.url_buf.clone());
+                let _ = self.config.save();
+            }
+            None => {}
+        }
     }
 
     fn push_audio_atomics(&self) {
@@ -513,6 +545,7 @@ impl App {
 
     fn refresh_telemetry(&mut self, out: &mut Deferred) {
         self.telemetry = self.engine.snapshot();
+        self.caret_tick = self.caret_tick.wrapping_add(1);
         if let Some(ref t) = self.toast {
             if Instant::now() >= t.expires {
                 self.toast = None;
@@ -795,7 +828,7 @@ unsafe extern "system" fn wnd_proc(
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut repaint = false;
-            let mut hand = false;
+            let mut cursor_kind: u8 = 0; // 0=arrow, 1=hand, 2=ibeam
 
             APP.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
@@ -804,10 +837,14 @@ unsafe extern "system" fn wnd_proc(
                         if app.drag != DragTarget::None {
                             app.update_slider_from_dip_x(dx);
                             repaint = true;
-                            hand = true;
+                            cursor_kind = 1;
                         } else {
                             let h = app.hit_test(dx, dy);
-                            hand = h.is_some();
+                            cursor_kind = match h {
+                                Some(Action::FocusField(_)) => 2,
+                                Some(_) => 1,
+                                None => 0,
+                            };
                             if app.hover != h {
                                 app.hover = h;
                                 repaint = true;
@@ -817,7 +854,12 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
 
-            if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+            let cur_id = match cursor_kind {
+                2 => IDC_IBEAM,
+                1 => IDC_HAND,
+                _ => IDC_ARROW,
+            };
+            if let Ok(cur) = LoadCursorW(None, cur_id) {
                 let _ = SetCursor(cur);
             }
             if repaint {
@@ -860,6 +902,47 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CHAR => {
+            let ch_u32 = wparam.0 as u32;
+            let mut repaint = false;
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if let Some(field) = app.active_field {
+                            if let Some(ch) = char::from_u32(ch_u32) {
+                                // Ignore control chars & whitespace inside keys/URLs
+                                if !ch.is_control() && !ch.is_whitespace() {
+                                    match field {
+                                        TextField::StreamKey => {
+                                            if app.key_buf.len() < 256 {
+                                                app.key_buf.push(ch);
+                                                let p = app.config.platform;
+                                                app.config.set_stream_key(p, &app.key_buf);
+                                                let _ = app.config.save();
+                                            }
+                                        }
+                                        TextField::IngestUrl => {
+                                            if app.url_buf.len() < 512 {
+                                                app.url_buf.push(ch);
+                                                let p = app.config.platform;
+                                                app.config.set_ingest_url(p, app.url_buf.clone());
+                                                let _ = app.config.save();
+                                            }
+                                        }
+                                    }
+                                    app.caret_tick = 0;
+                                    repaint = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            if repaint {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -869,6 +952,60 @@ unsafe extern "system" fn wnd_proc(
             APP.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
+                        // Active text input handling first
+                        if let Some(field) = app.active_field {
+                            if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                                app.commit_active_field();
+                                app.active_field = None;
+                                app.notify(
+                                    match field {
+                                        TextField::StreamKey => "Stream key saved",
+                                        TextField::IngestUrl => "Server URL saved",
+                                    },
+                                    false,
+                                );
+                                out.repaint = true;
+                            } else if vk == VK_BACK.0 || vk == VK_DELETE.0 {
+                                match field {
+                                    TextField::StreamKey => {
+                                        if ctrl {
+                                            app.key_buf.clear();
+                                        } else {
+                                            app.key_buf.pop();
+                                        }
+                                        let p = app.config.platform;
+                                        app.config.set_stream_key(p, &app.key_buf);
+                                        let _ = app.config.save();
+                                    }
+                                    TextField::IngestUrl => {
+                                        if ctrl {
+                                            app.url_buf.clear();
+                                        } else {
+                                            app.url_buf.pop();
+                                        }
+                                        let p = app.config.platform;
+                                        app.config.set_ingest_url(p, app.url_buf.clone());
+                                        let _ = app.config.save();
+                                    }
+                                }
+                                app.caret_tick = 0;
+                                out.repaint = true;
+                            } else if ctrl && (vk == b'V' as u16) {
+                                let mut dummy = false;
+                                let paste_act = match field {
+                                    TextField::StreamKey => Action::PasteKey,
+                                    TextField::IngestUrl => Action::PasteUrl,
+                                };
+                                handle_action(hwnd, app, paste_act, 0.0, &mut out, &mut dummy);
+                            } else if vk == VK_TAB.0 {
+                                app.commit_active_field();
+                                app.active_field = None;
+                                app.cycle_focus(shift);
+                                out.repaint = true;
+                            }
+                            return;
+                        }
+
                         if vk == VK_ESCAPE.0 {
                             if app.open_dropdown.is_some() {
                                 app.open_dropdown = None;
@@ -961,11 +1098,22 @@ unsafe extern "system" fn wnd_proc(
                         let (dx, dy) = app.px_to_dip(px, py);
                         app.focused = None;
                         if let Some(act) = app.hit_test(dx, dy) {
+                            if !matches!(act, Action::FocusField(_)) && app.active_field.is_some() {
+                                app.commit_active_field();
+                                app.active_field = None;
+                            }
                             app.pressed = Some(act);
                             handle_action(hwnd, app, act, dx, &mut out, &mut start_drag);
-                        } else if app.open_dropdown.is_some() {
-                            app.open_dropdown = None;
-                            out.repaint = true;
+                        } else {
+                            if app.active_field.is_some() {
+                                app.commit_active_field();
+                                app.active_field = None;
+                                out.repaint = true;
+                            }
+                            if app.open_dropdown.is_some() {
+                                app.open_dropdown = None;
+                                out.repaint = true;
+                            }
                         }
                     }
                 }
@@ -1255,6 +1403,8 @@ unsafe fn init_app(hwnd: HWND) {
         let _ = SetTimer(hwnd, TIMER_PREVIEW, PREVIEW_INTERVAL_MS, None);
     }
 
+    let init_key = config.get_stream_key(config.platform);
+    let init_url = config.ingest_url(config.platform);
     let app = App {
         dpi,
         d2d,
@@ -1284,6 +1434,10 @@ unsafe fn init_app(hwnd: HWND) {
         game_slider_rc: rect_f(0.0, 0.0, 0.0, 0.0),
         mic_slider_rc: rect_f(0.0, 0.0, 0.0, 0.0),
         key_visible: false,
+        active_field: None,
+        key_buf: init_key,
+        url_buf: init_url,
+        caret_tick: 0,
         toast: None,
         in_tray: false,
         tray_added,
@@ -1373,6 +1527,7 @@ fn handle_action(
                 }
                 DropdownId::Platform => {
                     app.config.platform = Platform::from_index(idx);
+                    app.sync_text_buffers();
                 }
                 DropdownId::Quality => {
                     app.config.quality = QualityPreset::from_index(idx);
@@ -1389,10 +1544,14 @@ fn handle_action(
             out.repaint = true;
         }
         Action::Nav(tab) => {
+            app.commit_active_field();
+            app.active_field = None;
             app.tab = tab;
             app.focused = None;
             if tab == NavTab::Sources {
                 app.windows = list_capturable_windows(hwnd);
+            } else if tab == NavTab::Settings {
+                app.sync_text_buffers();
             } else if tab == NavTab::Studio && app.config.preview_enabled {
                 app.update_preview_frame();
             }
@@ -1494,11 +1653,18 @@ fn handle_action(
             let _ = app.config.save();
             out.repaint = true;
         }
+        Action::FocusField(field) => {
+            app.sync_text_buffers();
+            app.active_field = Some(field);
+            app.caret_tick = 0;
+            out.repaint = true;
+        }
         Action::PasteKey => {
             if let Some(clip) = read_clipboard_text(hwnd) {
                 let trimmed = clip.trim();
                 if !trimmed.is_empty() {
                     let p = app.config.platform;
+                    app.key_buf = trimmed.to_string();
                     app.config.set_stream_key(p, trimmed);
                     let _ = app.config.save();
                     app.notify("Stream key saved", false);
@@ -1516,6 +1682,7 @@ fn handle_action(
         }
         Action::ClearKey => {
             let p = app.config.platform;
+            app.key_buf.clear();
             app.config.set_stream_key(p, "");
             let _ = app.config.save();
             app.notify("Stream key cleared", false);
@@ -1526,6 +1693,7 @@ fn handle_action(
                 let trimmed = clip.trim();
                 if trimmed.starts_with("rtmp://") || trimmed.starts_with("rtmps://") {
                     let p = app.config.platform;
+                    app.url_buf = trimmed.to_string();
                     app.config.set_ingest_url(p, trimmed.to_string());
                     let _ = app.config.save();
                     app.notify("Server URL saved", false);
@@ -1537,8 +1705,9 @@ fn handle_action(
         }
         Action::ResetUrl => {
             let p = app.config.platform;
-            app.config
-                .set_ingest_url(p, p.default_ingest_url().to_string());
+            let def = p.default_ingest_url().to_string();
+            app.url_buf = def.clone();
+            app.config.set_ingest_url(p, def);
             let _ = app.config.save();
             app.notify("Server URL reset", false);
             out.repaint = true;
@@ -2459,23 +2628,58 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
         false,
     );
 
-    d.text_left("Stream key (or Ctrl+V)", rect_f(476.0, 118.0, 740.0, 136.0), &d.fmt_micro, C_TEXT_MUTED);
+    d.text_left("Stream key (type or Ctrl+V)", rect_f(476.0, 118.0, 740.0, 136.0), &d.fmt_micro, C_TEXT_MUTED);
     let key_box = rect_f(476.0, 140.0, 760.0, 180.0);
-    d.card(key_box, 8.0, C_CARD_INNER, C_BORDER);
-    let raw_key = app.config.get_stream_key(app.config.platform);
-    let key_disp = if raw_key.is_empty() {
-        "Paste your key".to_string()
-    } else if app.key_visible {
-        raw_key.clone()
+    let key_editing = app.active_field == Some(TextField::StreamKey);
+    let key_hov = app.hover == Some(Action::FocusField(TextField::StreamKey));
+    d.card(
+        key_box,
+        8.0,
+        if key_editing { C_HOVER } else { C_CARD_INNER },
+        if key_editing {
+            C_TEXT
+        } else if key_hov {
+            C_BORDER_STRONG
+        } else {
+            C_BORDER
+        },
+    );
+    let raw_key = if key_editing {
+        app.key_buf.clone()
     } else {
-        "•".repeat(raw_key.len().clamp(10, 24))
+        app.config.get_stream_key(app.config.platform)
+    };
+    let show_caret = key_editing && (app.caret_tick / 2) % 2 == 0;
+    let key_disp = if raw_key.is_empty() {
+        if key_editing {
+            if show_caret { "|".to_string() } else { String::new() }
+        } else {
+            "Click to type or paste key".to_string()
+        }
+    } else {
+        let base = if app.key_visible {
+            let chars: Vec<char> = raw_key.chars().collect();
+            if chars.len() > 28 && key_editing {
+                format!("…{}", chars[chars.len() - 27..].iter().collect::<String>())
+            } else {
+                raw_key.clone()
+            }
+        } else {
+            "•".repeat(raw_key.chars().count().min(28))
+        };
+        if show_caret {
+            format!("{base}|")
+        } else {
+            base
+        }
     };
     d.text_left(
         &key_disp,
         rect_f(key_box.left + 12.0, key_box.top, key_box.right - 12.0, key_box.bottom),
         &d.fmt_small,
-        if raw_key.is_empty() { C_TEXT_MUTED } else { C_TEXT },
+        if raw_key.is_empty() && !key_editing { C_TEXT_MUTED } else { C_TEXT },
     );
+    app.push_hit(key_box, 8.0, Action::FocusField(TextField::StreamKey));
 
     let paste_k = rect_f(770.0, 140.0, 868.0, 180.0);
     let pk_bg = if app.pressed == Some(Action::PasteKey) {
@@ -2510,16 +2714,40 @@ fn draw_settings_page(app: &mut App, d: &D2dRenderer) {
     app.push_hit(clr_k, 8.0, Action::ClearKey);
 
     if is_custom {
-        d.text_left("Custom server URL", rect_f(left + 20.0, 198.0, 440.0, 216.0), &d.fmt_micro, C_TEXT_MUTED);
+        d.text_left("Custom server URL (type or paste)", rect_f(left + 20.0, 198.0, 440.0, 216.0), &d.fmt_micro, C_TEXT_MUTED);
         let url_box = rect_f(left + 20.0, 220.0, 816.0, 260.0);
-        d.card(url_box, 8.0, C_CARD_INNER, C_BORDER);
-        let cur_url = app.config.ingest_url(app.config.platform);
+        let url_editing = app.active_field == Some(TextField::IngestUrl);
+        let url_hov = app.hover == Some(Action::FocusField(TextField::IngestUrl));
+        d.card(
+            url_box,
+            8.0,
+            if url_editing { C_HOVER } else { C_CARD_INNER },
+            if url_editing {
+                C_TEXT
+            } else if url_hov {
+                C_BORDER_STRONG
+            } else {
+                C_BORDER
+            },
+        );
+        let cur_url = if url_editing {
+            app.url_buf.clone()
+        } else {
+            app.config.ingest_url(app.config.platform)
+        };
+        let url_caret = url_editing && (app.caret_tick / 2) % 2 == 0;
+        let url_disp = if url_caret {
+            format!("{cur_url}|")
+        } else {
+            cur_url
+        };
         d.text_left(
-            &cur_url,
+            &url_disp,
             rect_f(url_box.left + 12.0, url_box.top, url_box.right - 12.0, url_box.bottom),
             &d.fmt_small,
-            C_TEXT_SEC,
+            if url_editing { C_TEXT } else { C_TEXT_SEC },
         );
+        app.push_hit(url_box, 8.0, Action::FocusField(TextField::IngestUrl));
         let paste_u = rect_f(826.0, 220.0, 918.0, 260.0);
         d.card(
             paste_u,
