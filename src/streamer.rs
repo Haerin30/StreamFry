@@ -1,0 +1,655 @@
+use crate::audio::{AudioCaptureSession, AudioControls, TARGET_SAMPLE_RATE};
+use crate::config::{mask_secret, AspectMode, EncoderKind, QualityPreset};
+use crate::hardware::{detect_screen_resolution, process_ram_mb, self_ram_mb};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamState {
+    Idle,
+    Starting,
+    Live,
+    Testing,
+    Reconnecting,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamTelemetry {
+    pub state: StreamState,
+    pub fps: f32,
+    pub bitrate_kbps: f32,
+    pub dropped_frames: u64,
+    pub elapsed_secs: u64,
+    pub total_ram_mb: f64,
+    pub ffmpeg_ram_mb: f64,
+    pub app_ram_mb: f64,
+    pub encoder_label: String,
+    pub last_message: String,
+}
+
+impl Default for StreamTelemetry {
+    fn default() -> Self {
+        Self {
+            state: StreamState::Idle,
+            fps: 0.0,
+            bitrate_kbps: 0.0,
+            dropped_frames: 0,
+            elapsed_secs: 0,
+            total_ram_mb: self_ram_mb(),
+            ffmpeg_ram_mb: 0.0,
+            app_ram_mb: self_ram_mb(),
+            encoder_label: String::new(),
+            last_message: "Ready to stream".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamTarget {
+    Live {
+        publish_url: String,
+        secret_key: String,
+        platform_label: String,
+    },
+    LocalTest {
+        save_mp4: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamJobConfig {
+    pub ffmpeg_path: PathBuf,
+    pub encoder: EncoderKind,
+    pub quality: QualityPreset,
+    pub aspect_mode: AspectMode,
+    pub draw_mouse: bool,
+    pub auto_reconnect: bool,
+    pub mic_device_id: Option<String>,
+    pub target: StreamTarget,
+}
+
+pub struct StreamEngine {
+    telemetry: Arc<Mutex<StreamTelemetry>>,
+    stop_flag: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl StreamEngine {
+    pub fn new() -> Self {
+        Self {
+            telemetry: Arc::new(Mutex::new(StreamTelemetry::default())),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            child_pid: Arc::new(AtomicU32::new(0)),
+            worker: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        if let Ok(t) = self.telemetry.lock() {
+            matches!(
+                t.state,
+                StreamState::Starting
+                    | StreamState::Live
+                    | StreamState::Testing
+                    | StreamState::Reconnecting
+            )
+        } else {
+            false
+        }
+    }
+
+    pub fn snapshot(&self) -> StreamTelemetry {
+        let app_mb = self_ram_mb();
+        let pid = self.child_pid.load(Ordering::Relaxed);
+        let ff_mb = if pid > 0 { process_ram_mb(pid) } else { 0.0 };
+
+        let mut snap = self
+            .telemetry
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        snap.app_ram_mb = app_mb;
+        snap.ffmpeg_ram_mb = ff_mb;
+        snap.total_ram_mb = app_mb + ff_mb;
+        snap
+    }
+
+    pub fn start(
+        &mut self,
+        job: StreamJobConfig,
+        audio_controls: Arc<AudioControls>,
+    ) -> Result<(), String> {
+        if self.is_active() {
+            return Err("Stream is already running.".into());
+        }
+        // Clean up any finished previous handle
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+
+        self.stop_flag.store(false, Ordering::Relaxed);
+        self.child_pid.store(0, Ordering::Relaxed);
+
+        let is_test = matches!(job.target, StreamTarget::LocalTest { .. });
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.state = StreamState::Starting;
+            t.fps = 0.0;
+            t.bitrate_kbps = 0.0;
+            t.dropped_frames = 0;
+            t.elapsed_secs = 0;
+            t.encoder_label = short_encoder_name(job.encoder).to_string();
+            t.last_message = if is_test {
+                "Starting local GPU test...".into()
+            } else {
+                "Connecting to ingest server...".into()
+            };
+        }
+
+        let telemetry = Arc::clone(&self.telemetry);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let child_pid = Arc::clone(&self.child_pid);
+
+        let handle = thread::Builder::new()
+            .name("streamfry-stream-worker".into())
+            .spawn(move || {
+                run_stream_supervisor(job, audio_controls, telemetry, stop_flag, child_pid);
+            })
+            .map_err(|e| format!("Failed to spawn stream worker: {e}"))?;
+
+        self.worker = Some(handle);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        self.child_pid.store(0, Ordering::Relaxed);
+        if let Ok(mut t) = self.telemetry.lock() {
+            if !matches!(t.state, StreamState::Error(_)) {
+                t.state = StreamState::Idle;
+                t.fps = 0.0;
+                t.bitrate_kbps = 0.0;
+                t.last_message = "Stream stopped cleanly".into();
+            }
+        }
+    }
+}
+
+impl Drop for StreamEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn short_encoder_name(enc: EncoderKind) -> &'static str {
+    match enc {
+        EncoderKind::IntelQsv => "Intel QSV",
+        EncoderKind::NvidiaNvenc => "NVENC",
+        EncoderKind::AmdAmf => "AMD AMF",
+        EncoderKind::CpuX264 | EncoderKind::Auto => "x264",
+    }
+}
+
+fn run_stream_supervisor(
+    job: StreamJobConfig,
+    audio_controls: Arc<AudioControls>,
+    telemetry: Arc<Mutex<StreamTelemetry>>,
+    stop_flag: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+) {
+    let session_start = Instant::now();
+    let is_live = matches!(job.target, StreamTarget::Live { .. });
+    let secret = match &job.target {
+        StreamTarget::Live { secret_key, .. } => secret_key.clone(),
+        StreamTarget::LocalTest { .. } => String::new(),
+    };
+
+    // Start native WASAPI capture once for the whole streaming session
+    let mut audio_session =
+        AudioCaptureSession::start(Arc::clone(&audio_controls), job.mic_device_id.clone());
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let args = build_ffmpeg_args(&job);
+        let spawn_res = Command::new(&job.ffmpeg_path)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+
+        let mut child: Child = match spawn_res {
+            Ok(c) => c,
+            Err(e) => {
+                if let Ok(mut t) = telemetry.lock() {
+                    t.state = StreamState::Error(format!("Failed to launch FFmpeg: {e}"));
+                    t.last_message = format!("FFmpeg launch failed: {e}");
+                }
+                break;
+            }
+        };
+
+        child_pid.store(child.id(), Ordering::Relaxed);
+
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            break;
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        // Parse FFmpeg -progress pipe:1 telemetry on stdout
+        let tel_out = Arc::clone(&telemetry);
+        let live_flag = is_live;
+        let platform_desc = match &job.target {
+            StreamTarget::Live { platform_label, .. } => format!("Live on {platform_label}"),
+            StreamTarget::LocalTest { save_mp4: Some(p) } => {
+                format!("Recording test clip: {}", p.display())
+            }
+            StreamTarget::LocalTest { save_mp4: None } => {
+                "Local GPU Benchmark Active (No Upload)".into()
+            }
+        };
+
+        let stdout_handle = thread::spawn(move || {
+            if let Some(out) = stdout {
+                let reader = BufReader::new(out);
+                let mut cur_fps = 0.0f32;
+                let mut cur_kbps = 0.0f32;
+                let mut cur_drop = 0u64;
+
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(val) = line.strip_prefix("fps=") {
+                        if let Ok(v) = val.trim().parse::<f32>() {
+                            cur_fps = v;
+                        }
+                    } else if let Some(val) = line.strip_prefix("bitrate=") {
+                        let cleaned = val.trim().trim_end_matches("kbits/s").trim();
+                        if let Ok(v) = cleaned.parse::<f32>() {
+                            cur_kbps = v;
+                        }
+                    } else if let Some(val) = line.strip_prefix("drop_frames=") {
+                        if let Ok(v) = val.trim().parse::<u64>() {
+                            cur_drop = v;
+                        }
+                    } else if line.starts_with("progress=") {
+                        if let Ok(mut t) = tel_out.lock() {
+                            if matches!(
+                                t.state,
+                                StreamState::Starting | StreamState::Reconnecting
+                            ) {
+                                t.state = if live_flag {
+                                    StreamState::Live
+                                } else {
+                                    StreamState::Testing
+                                };
+                                t.last_message = platform_desc.clone();
+                            }
+                            t.fps = cur_fps;
+                            t.bitrate_kbps = cur_kbps;
+                            t.dropped_frames = cur_drop;
+                            t.elapsed_secs = session_start.elapsed().as_secs();
+                        }
+                    }
+                }
+            }
+        });
+
+        // Capture stderr errors safely (always masking stream key)
+        let last_err = Arc::new(Mutex::new(String::new()));
+        let last_err_ref = Arc::clone(&last_err);
+        let secret_clone = secret.clone();
+        let stderr_handle = thread::spawn(move || {
+            if let Some(err) = stderr {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let safe = mask_secret(trimmed, &secret_clone);
+                        if let Ok(mut slot) = last_err_ref.lock() {
+                            *slot = safe;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Pump 20ms stereo 48kHz PCM chunks (960 frames) paced against wall clock
+        const CHUNK_FRAMES: usize = (TARGET_SAMPLE_RATE as usize) / 50; // 960 frames = 20ms
+        let mut pcm_bytes = Vec::with_capacity(CHUNK_FRAMES * 2 * 4);
+        let pump_origin = Instant::now();
+        let mut chunk_index: u64 = 0;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            // Update uptime smoothly even during initial handshake
+            if chunk_index % 25 == 0 {
+                if let Ok(mut t) = telemetry.lock() {
+                    t.elapsed_secs = session_start.elapsed().as_secs();
+                }
+            }
+
+            audio_session.mix_into_bytes(CHUNK_FRAMES, &mut pcm_bytes);
+            if stdin.write_all(&pcm_bytes).is_err() {
+                break;
+            }
+
+            chunk_index += 1;
+            let next_deadline = pump_origin + Duration::from_millis(chunk_index * 20);
+            let now = Instant::now();
+            if next_deadline > now {
+                let wait = next_deadline - now;
+                thread::sleep(wait);
+            }
+        }
+
+        // Close stdin cleanly so FFmpeg finishes flushing via -shortest
+        drop(stdin);
+
+        // Give FFmpeg up to 3 seconds to finish flushing cleanly, then kill if hung
+        let wait_start = Instant::now();
+        let mut exit_code: Option<i32> = None;
+        while wait_start.elapsed() < Duration::from_secs(3) {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        if exit_code.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        child_pid.store(0, Ordering::Relaxed);
+
+        let _ = stdout_handle.join();
+        let _ = stderr_handle.join();
+
+        if stop_flag.load(Ordering::Relaxed) {
+            if let Ok(mut t) = telemetry.lock() {
+                t.state = StreamState::Idle;
+                t.fps = 0.0;
+                t.bitrate_kbps = 0.0;
+                t.last_message = match &job.target {
+                    StreamTarget::LocalTest { save_mp4: Some(p) } => {
+                        format!("Saved test clip to {}", p.display())
+                    }
+                    _ => "Stream stopped cleanly".into(),
+                };
+            }
+            break;
+        }
+
+        // Unexpected exit (network drop or bad stream key / encoder issue)
+        let err_msg = last_err
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "FFmpeg exited unexpectedly".into());
+
+        if is_live && job.auto_reconnect {
+            if let Ok(mut t) = telemetry.lock() {
+                t.state = StreamState::Reconnecting;
+                t.fps = 0.0;
+                t.bitrate_kbps = 0.0;
+                t.last_message = if err_msg.is_empty() {
+                    "Connection dropped — reconnecting in 3s...".into()
+                } else {
+                    format!("Reconnecting in 3s ({err_msg})")
+                };
+            }
+            for _ in 0..30 {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            continue;
+        } else {
+            if let Ok(mut t) = telemetry.lock() {
+                t.state = StreamState::Error(err_msg.clone());
+                t.fps = 0.0;
+                t.bitrate_kbps = 0.0;
+                t.last_message = if err_msg.is_empty() {
+                    "Stream ended unexpectedly".into()
+                } else {
+                    err_msg
+                };
+            }
+            break;
+        }
+    }
+
+    audio_session.stop();
+}
+
+fn build_ddagrab_spec(
+    fps: u32,
+    draw_mouse: bool,
+    aspect: AspectMode,
+    screen_w: u32,
+    screen_h: u32,
+) -> String {
+    let mouse_flag = if draw_mouse { 1 } else { 0 };
+    let mut spec = format!("ddagrab=framerate={fps}:draw_mouse={mouse_flag}");
+
+    if aspect == AspectMode::CenterCrop16x9 {
+        let lhs = screen_w * 9;
+        let rhs = screen_h * 16;
+        if lhs > rhs {
+            // Ultrawide -> crop left/right
+            let crop_w = ((screen_h * 16 / 9) & !1).min(screen_w);
+            let crop_h = screen_h & !1;
+            let ox = (screen_w.saturating_sub(crop_w)) / 2;
+            spec.push_str(&format!(":video_size={crop_w}x{crop_h}:offset_x={ox}:offset_y=0"));
+        } else if lhs < rhs {
+            // 16:10 (e.g. 1920x1200) -> center crop top/bottom to exact 16:9
+            let crop_w = screen_w & !1;
+            let crop_h = ((screen_w * 9 / 16) & !1).min(screen_h);
+            let oy = (screen_h.saturating_sub(crop_h)) / 2;
+            spec.push_str(&format!(":video_size={crop_w}x{crop_h}:offset_x=0:offset_y={oy}"));
+        }
+    }
+    spec
+}
+
+fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
+    let (out_w, out_h) = job.quality.dimensions();
+    let fps = job.quality.fps();
+    let kbps = job.quality.bitrate_kbps();
+    let gop = fps * 2; // 2-second keyframe interval required by YouTube, Twitch, Facebook
+    let (screen_w, screen_h) = detect_screen_resolution();
+    let dda_spec = build_ddagrab_spec(fps, job.draw_mouse, job.aspect_mode, screen_w, screen_h);
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+    ];
+
+    // Hardware device init
+    match job.encoder {
+        EncoderKind::IntelQsv => {
+            args.extend([
+                "-init_hw_device".into(),
+                "d3d11va=dx11".into(),
+                "-init_hw_device".into(),
+                "qsv=qsv@dx11".into(),
+                "-filter_hw_device".into(),
+                "qsv".into(),
+            ]);
+        }
+        EncoderKind::NvidiaNvenc | EncoderKind::AmdAmf => {
+            args.extend([
+                "-init_hw_device".into(),
+                "d3d11va=dx11".into(),
+                "-filter_hw_device".into(),
+                "dx11".into(),
+            ]);
+        }
+        EncoderKind::CpuX264 | EncoderKind::Auto => {}
+    }
+
+    // Input 0: Zero-copy Windows Desktop Duplication GPU capture
+    args.extend(["-f".into(), "lavfi".into(), "-i".into(), dda_spec]);
+
+    // Input 1: Continuous 48kHz stereo f32le PCM from StreamFry's WASAPI mixer
+    args.extend([
+        "-f".into(),
+        "f32le".into(),
+        "-ar".into(),
+        TARGET_SAMPLE_RATE.to_string(),
+        "-ac".into(),
+        "2".into(),
+        "-channel_layout".into(),
+        "stereo".into(),
+        "-thread_queue_size".into(),
+        "128".into(),
+        "-i".into(),
+        "pipe:0".into(),
+    ]);
+
+    // Explicit stream mapping
+    args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into()]);
+
+    // Video filter & encoder
+    match job.encoder {
+        EncoderKind::IntelQsv => {
+            args.extend([
+                "-vf".into(),
+                format!("hwmap=derive_device=qsv,scale_qsv=w={out_w}:h={out_h}:format=nv12"),
+                "-c:v".into(),
+                "h264_qsv".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-profile:v".into(),
+                "high".into(),
+                "-async_depth".into(),
+                "1".into(),
+                "-bf".into(),
+                "0".into(),
+            ]);
+        }
+        EncoderKind::NvidiaNvenc => {
+            args.extend([
+                "-vf".into(),
+                format!("scale_d3d11=width={out_w}:height={out_h}:format=nv12"),
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                "p1".into(),
+                "-tune".into(),
+                "ll".into(),
+                "-rc".into(),
+                "cbr".into(),
+                "-bf".into(),
+                "0".into(),
+            ]);
+        }
+        EncoderKind::AmdAmf => {
+            args.extend([
+                "-vf".into(),
+                format!("scale_d3d11=width={out_w}:height={out_h}:format=nv12"),
+                "-c:v".into(),
+                "h264_amf".into(),
+                "-usage".into(),
+                "ultralowlatency".into(),
+                "-quality".into(),
+                "speed".into(),
+                "-rc".into(),
+                "cbr".into(),
+                "-bf".into(),
+                "0".into(),
+            ]);
+        }
+        EncoderKind::CpuX264 | EncoderKind::Auto => {
+            args.extend([
+                "-vf".into(),
+                format!("hwdownload,format=bgra,scale={out_w}:{out_h},format=yuv420p"),
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "ultrafast".into(),
+                "-tune".into(),
+                "zerolatency".into(),
+                "-bf".into(),
+                "0".into(),
+            ]);
+        }
+    }
+
+    // Bitrate / GOP / CFR rate control (broadcast-compliant for YouTube, Twitch, Facebook)
+    args.extend([
+        "-g".into(),
+        gop.to_string(),
+        "-b:v".into(),
+        format!("{kbps}k"),
+        "-maxrate".into(),
+        format!("{kbps}k"),
+        "-bufsize".into(),
+        format!("{}k", kbps * 2),
+        "-fps_mode".into(),
+        "cfr".into(),
+    ]);
+
+    // Audio encoder (AAC 128 kbps 48kHz stereo — universally supported)
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "128k".into(),
+        "-ar".into(),
+        TARGET_SAMPLE_RATE.to_string(),
+        "-ac".into(),
+        "2".into(),
+        "-shortest".into(),
+    ]);
+
+    // Output destination
+    match &job.target {
+        StreamTarget::Live { publish_url, .. } => {
+            args.extend([
+                "-flvflags".into(),
+                "no_duration_filesize".into(),
+                "-f".into(),
+                "flv".into(),
+                publish_url.clone(),
+            ]);
+        }
+        StreamTarget::LocalTest { save_mp4: Some(path) } => {
+            args.extend([
+                "-movflags".into(),
+                "+faststart".into(),
+                "-f".into(),
+                "mp4".into(),
+                "-y".into(),
+                path.to_string_lossy().into_owned(),
+            ]);
+        }
+        StreamTarget::LocalTest { save_mp4: None } => {
+            args.extend(["-f".into(), "flv".into(), "NUL".into()]);
+        }
+    }
+
+    args
+}
