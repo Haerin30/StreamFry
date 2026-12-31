@@ -2,6 +2,7 @@
 
 mod audio;
 mod config;
+mod dialogs;
 mod hardware;
 mod preview;
 mod streamer;

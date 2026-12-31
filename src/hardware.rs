@@ -38,8 +38,6 @@ pub struct WindowInfo {
 #[derive(Debug, Clone)]
 pub struct HardwareInfo {
     pub gpu_name: String,
-    pub screen_width: u32,
-    pub screen_height: u32,
     pub ffmpeg_path: Option<PathBuf>,
     pub recommended_encoder: EncoderKind,
     pub displays: Vec<DisplayInfo>,
@@ -49,10 +47,6 @@ pub struct HardwareInfo {
 impl HardwareInfo {
     pub fn detect() -> Self {
         let (gpu_name, gpu_vendor_id, displays) = detect_gpu_and_displays();
-        let (screen_width, screen_height) = displays
-            .first()
-            .map(|d| (d.width, d.height))
-            .unwrap_or_else(detect_screen_resolution);
         let ffmpeg_path = find_ffmpeg();
 
         let (has_qsv, has_nvenc, has_amf) = if let Some(ref ff) = ffmpeg_path {
@@ -86,8 +80,6 @@ impl HardwareInfo {
 
         Self {
             gpu_name,
-            screen_width,
-            screen_height,
             ffmpeg_path,
             recommended_encoder,
             displays,
@@ -118,19 +110,6 @@ impl HardwareInfo {
                     height: h,
                 }
             })
-    }
-
-    pub fn summary_line(&self) -> String {
-        let enc = match self.recommended_encoder {
-            EncoderKind::IntelQsv => "Intel QSV (Zero-Copy)",
-            EncoderKind::NvidiaNvenc => "NVIDIA NVENC (Zero-Copy)",
-            EncoderKind::AmdAmf => "AMD AMF (Zero-Copy)",
-            EncoderKind::CpuX264 | EncoderKind::Auto => "CPU x264",
-        };
-        format!(
-            "{}  |  {}x{}  |  {}",
-            self.gpu_name, self.screen_width, self.screen_height, enc
-        )
     }
 }
 

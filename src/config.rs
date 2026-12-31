@@ -190,6 +190,32 @@ pub enum CaptureMode {
     Window,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScenePreset {
+    GameplayMaxFps,
+    GameplayWebcam,
+    FullStudio,
+    WindowFocus,
+}
+
+impl ScenePreset {
+    pub const ALL: [ScenePreset; 4] = [
+        ScenePreset::GameplayMaxFps,
+        ScenePreset::GameplayWebcam,
+        ScenePreset::FullStudio,
+        ScenePreset::WindowFocus,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScenePreset::GameplayMaxFps => "Gameplay (Max FPS)",
+            ScenePreset::GameplayWebcam => "Gameplay + Webcam",
+            ScenePreset::FullStudio => "Full Studio Overlay",
+            ScenePreset::WindowFocus => "Window Focus",
+        }
+    }
+}
+
 impl CaptureMode {
     pub const ALL: [CaptureMode; 2] = [CaptureMode::Display, CaptureMode::Window];
 
@@ -319,6 +345,7 @@ pub struct AppConfig {
     pub quality: QualityPreset,
     pub aspect_mode: AspectMode,
     pub encoder: EncoderKind,
+    pub active_scene: ScenePreset,
     // Sources
     pub capture_mode: CaptureMode,
     pub display_index: u32,
@@ -359,6 +386,7 @@ impl Default for AppConfig {
             quality: QualityPreset::P720_60,
             aspect_mode: AspectMode::CenterCrop16x9,
             encoder: EncoderKind::Auto,
+            active_scene: ScenePreset::GameplayMaxFps,
             capture_mode: CaptureMode::Display,
             display_index: 0,
             window_title: None,
