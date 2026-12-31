@@ -481,15 +481,27 @@ pub fn validate_rtmp_url(url: &str) -> Result<String, String> {
 }
 
 pub fn build_publish_url(ingest_url: &str, stream_key: &str) -> Result<String, String> {
-    let base = validate_rtmp_url(ingest_url)?;
-    let key = stream_key.trim();
+    let cleaned_key: String = stream_key
+        .chars()
+        .filter(|&c| c != '\u{FEFF}' && c != '\u{200B}' && c != '\u{200C}' && c != '\u{200D}')
+        .collect();
+    let key = cleaned_key.trim();
     if key.is_empty() {
         return Err("Please enter your Stream Key before going live.".into());
     }
     if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Stream Key contains invalid whitespace or control characters.".into());
     }
-    Ok(format!("{base}/{key}"))
+    // If user pasted a complete rtmp:// or rtmps:// publish URL into Stream Key, use it directly
+    if key.starts_with("rtmp://") || key.starts_with("rtmps://") {
+        return validate_rtmp_url(key);
+    }
+    let base = validate_rtmp_url(ingest_url)?;
+    let key_part = key.trim_start_matches('/');
+    if key_part.is_empty() {
+        return Err("Please enter your Stream Key before going live.".into());
+    }
+    Ok(format!("{base}/{key_part}"))
 }
 
 pub fn mask_secret(text: &str, secret: &str) -> String {
@@ -573,6 +585,20 @@ mod tests {
     fn publish_url_validation() {
         let ok = build_publish_url("rtmps://live.twitch.tv/app/", "live_key_999").unwrap();
         assert_eq!(ok, "rtmps://live.twitch.tv/app/live_key_999");
+
+        let fb = build_publish_url(
+            "rtmps://live-api-s.facebook.com:443/rtmp",
+            "/FB-123456-0-AbCd",
+        )
+        .unwrap();
+        assert_eq!(fb, "rtmps://live-api-s.facebook.com:443/rtmp/FB-123456-0-AbCd");
+
+        let full = build_publish_url(
+            "rtmps://live-api-s.facebook.com:443/rtmp",
+            "rtmps://live-api-s.facebook.com:443/rtmp/FB-123456-0-AbCd",
+        )
+        .unwrap();
+        assert_eq!(full, "rtmps://live-api-s.facebook.com:443/rtmp/FB-123456-0-AbCd");
 
         assert!(build_publish_url("http://insecure.example.com", "abc").is_err());
         assert!(build_publish_url("rtmps://live.twitch.tv/app", "   ").is_err());

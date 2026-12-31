@@ -2833,6 +2833,24 @@ fn draw_top_header(app: &mut App, d: &D2dRenderer) {
         Some(pill_dot),
     );
 
+    // Surface live connection error or reconnect reason clearly right beside the status pill
+    if matches!(
+        app.telemetry.state,
+        StreamState::Reconnecting | StreamState::Error(_)
+    ) && !app.telemetry.last_message.is_empty()
+    {
+        d.text_left(
+            &app.telemetry.last_message,
+            rect_f(336.0 + pill_w, 24.0, 762.0, 46.0),
+            &d.fmt_micro,
+            if matches!(app.telemetry.state, StreamState::Error(_)) {
+                C_RED
+            } else {
+                C_AMBER
+            },
+        );
+    }
+
     // Primary top-right broadcast controls (40px tall generous hit targets with hover/press states)
     let is_testing = matches!(app.telemetry.state, StreamState::Testing);
     let is_live = app.engine.is_active() && !is_testing;

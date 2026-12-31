@@ -337,8 +337,8 @@ fn run_stream_supervisor(
             }
         });
 
-        let last_err = Arc::new(Mutex::new(String::new()));
-        let last_err_ref = Arc::clone(&last_err);
+        let err_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let err_lines_ref = Arc::clone(&err_lines);
         let secret_clone = secret.clone();
         let stderr_handle = thread::spawn(move || {
             if let Some(err) = stderr {
@@ -347,8 +347,10 @@ fn run_stream_supervisor(
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         let safe = mask_secret(trimmed, &secret_clone);
-                        if let Ok(mut slot) = last_err_ref.lock() {
-                            *slot = safe;
+                        if let Ok(mut list) = err_lines_ref.lock() {
+                            if list.len() < 40 {
+                                list.push(safe);
+                            }
                         }
                     }
                 }
@@ -418,10 +420,14 @@ fn run_stream_supervisor(
             break;
         }
 
-        let err_msg = last_err
+        let collected_errs = err_lines
             .lock()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| "FFmpeg exited unexpectedly".into());
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        if !collected_errs.is_empty() {
+            write_stream_log(&collected_errs);
+        }
+        let err_msg = summarize_ffmpeg_error(&collected_errs);
 
         if is_live && job.auto_reconnect {
             if let Ok(mut t) = telemetry.lock() {
@@ -578,6 +584,7 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
     }
 
     // Input 1: Continuous 48kHz stereo f32le PCM from StreamFry's WASAPI mixer
+    // Note: Do NOT pass -thread_queue_size on inputs (rejected by FFmpeg 9.x).
     args.extend([
         "-f".into(),
         "f32le".into(),
@@ -585,10 +592,8 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         TARGET_SAMPLE_RATE.to_string(),
         "-ac".into(),
         "2".into(),
-        "-channel_layout".into(),
+        "-ch_layout".into(),
         "stereo".into(),
-        "-thread_queue_size".into(),
-        "128".into(),
         "-i".into(),
         "pipe:0".into(),
     ]);
@@ -603,8 +608,6 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
             "64M".into(),
             "-framerate".into(),
             "30".into(),
-            "-thread_queue_size".into(),
-            "64".into(),
             "-i".into(),
             format!("video={cam}"),
         ]);
@@ -639,7 +642,9 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
             EncoderKind::IntelQsv => {
                 args.extend([
                     "-vf".into(),
-                    format!("hwmap=derive_device=qsv,scale_qsv=w={out_w}:h={out_h}:format=nv12"),
+                    format!(
+                        "hwmap=derive_device=qsv,vpp_qsv=w={out_w}:h={out_h}:format=nv12:out_range=limited:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709"
+                    ),
                 ]);
             }
             EncoderKind::NvidiaNvenc | EncoderKind::AmdAmf => {
@@ -651,7 +656,9 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
             EncoderKind::CpuX264 | EncoderKind::Auto => {
                 args.extend([
                     "-vf".into(),
-                    format!("hwdownload,format=bgra,scale={out_w}:{out_h},format=yuv420p"),
+                    format!(
+                        "hwdownload,format=bgra,scale={out_w}:{out_h}:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+                    ),
                 ]);
             }
         }
@@ -668,19 +675,19 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
             match job.encoder {
                 EncoderKind::IntelQsv => {
                     fc_parts.push(format!(
-                        "[0:v]hwmap=derive_device=qsv,scale_qsv=w={out_w}:h={out_h}:format=nv12,hwdownload,format=nv12[base]"
+                        "[0:v]hwmap=derive_device=qsv,vpp_qsv=w={out_w}:h={out_h}:format=nv12:out_range=limited:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709,hwdownload,format=nv12[base]"
                     ));
                 }
                 _ => {
                     fc_parts.push(format!(
-                        "[0:v]hwdownload,format=bgra,scale={out_w}:{out_h},format={target_pix}[base]"
+                        "[0:v]hwdownload,format=bgra,scale={out_w}:{out_h}:out_color_matrix=bt709:out_range=tv,format={target_pix}[base]"
                     ));
                 }
             }
         } else {
             // Window capture -> aspect-preserving fit inside 16:9 canvas
             fc_parts.push(format!(
-                "[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black,format={target_pix}[base]"
+                "[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black,format={target_pix}[base]"
             ));
         }
 
@@ -736,9 +743,15 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
                 "veryfast".into(),
                 "-profile:v".into(),
                 "high".into(),
+                "-level".into(),
+                "42".into(),
                 "-async_depth".into(),
                 "1".into(),
                 "-bf".into(),
+                "0".into(),
+                "-forced_idr".into(),
+                "1".into(),
+                "-idr_interval".into(),
                 "0".into(),
             ]);
         }
@@ -754,6 +767,8 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
                 "cbr".into(),
                 "-bf".into(),
                 "0".into(),
+                "-forced-idr".into(),
+                "1".into(),
             ]);
         }
         EncoderKind::AmdAmf => {
@@ -778,6 +793,10 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
                 "ultrafast".into(),
                 "-tune".into(),
                 "zerolatency".into(),
+                "-profile:v".into(),
+                "high".into(),
+                "-level".into(),
+                "4.2".into(),
                 "-bf".into(),
                 "0".into(),
             ]);
@@ -785,6 +804,8 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
     }
 
     args.extend([
+        "-flags".into(),
+        "+global_header".into(),
         "-g".into(),
         gop.to_string(),
         "-b:v".into(),
@@ -803,15 +824,19 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         "-b:a".into(),
         "128k".into(),
         "-ar".into(),
-        TARGET_SAMPLE_RATE.to_string(),
+        "44100".into(),
         "-ac".into(),
         "2".into(),
+        "-max_muxing_queue_size".into(),
+        "1024".into(),
         "-shortest".into(),
     ]);
 
     match &job.target {
         StreamTarget::Live { publish_url, .. } => {
             args.extend([
+                "-tcp_nodelay".into(),
+                "1".into(),
                 "-flvflags".into(),
                 "no_duration_filesize".into(),
                 "-f".into(),
@@ -837,4 +862,36 @@ pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
     }
 
     args
+}
+
+fn summarize_ffmpeg_error(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return "FFmpeg exited unexpectedly".into();
+    }
+    let joined = lines.join(" | ");
+    if joined.contains("IO error: End of file") || joined.contains("Error in the pull function") {
+        return "Ingest closed connection — verify Stream Key is active".into();
+    }
+    if joined.contains("Connection refused") || joined.contains("Failed to resolve hostname") {
+        return "Cannot reach stream server — check internet/firewall".into();
+    }
+    for l in lines {
+        if !l.starts_with("Error opening output files:")
+            && !l.starts_with("Error opening input files:")
+            && !l.starts_with("Error parsing options")
+        {
+            return l.clone();
+        }
+    }
+    lines.first().cloned().unwrap_or_else(|| "FFmpeg error".into())
+}
+
+fn write_stream_log(lines: &[String]) {
+    if let Some(base) = std::env::var_os("APPDATA") {
+        let dir = PathBuf::from(base).join("StreamFry");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("stream.log");
+        let body = lines.join("\r\n");
+        let _ = std::fs::write(path, body);
+    }
 }
