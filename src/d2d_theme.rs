@@ -445,6 +445,44 @@ impl D2dRenderer {
         self.stroke_rounded(rect_f(x, y + 1.5, x + 13.5, y + 12.0), 2.0, col, 1.3);
         self.line(x, y + 4.8, x + 13.5, y + 4.8, col, 1.2);
     }
+
+    /// Crisp anti-aliased chevron-down (or up when open) for Shadcn-style dropdowns
+    pub fn icon_chevron(&self, cx: f32, cy: f32, open: bool, col: D2D1_COLOR_F) {
+        let dy = if open { -2.2 } else { 2.2 };
+        self.line(cx - 4.0, cy - dy, cx, cy + dy, col, 1.5);
+        self.line(cx, cy + dy, cx + 4.0, cy - dy, col, 1.5);
+    }
+
+    /// Shadcn-style closed dropdown trigger box
+    pub fn dropdown_trigger(
+        &self,
+        rc: D2D_RECT_F,
+        value: &str,
+        open: bool,
+        hovered: bool,
+    ) {
+        let border = if open {
+            C_TEXT_SEC
+        } else if hovered {
+            C_BORDER_STRONG
+        } else {
+            C_BORDER
+        };
+        let bg = if open || hovered { C_HOVER } else { C_CARD_INNER };
+        self.card(rc, 8.0, bg, border);
+        self.text_left(
+            value,
+            rect_f(rc.left + 12.0, rc.top, rc.right - 30.0, rc.bottom),
+            &self.fmt_small_med,
+            C_TEXT,
+        );
+        self.icon_chevron(
+            rc.right - 16.0,
+            (rc.top + rc.bottom) * 0.5,
+            open,
+            C_TEXT_SEC,
+        );
+    }
 }
 
 unsafe fn make_fmt(
