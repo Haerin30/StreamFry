@@ -7,7 +7,7 @@ use crate::streamer::{StreamEngine, StreamJobConfig, StreamState, StreamTarget, 
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -26,35 +26,35 @@ use windows::Win32::UI::Controls::{
     InitCommonControlsEx, DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES,
     INITCOMMONCONTROLSEX, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TBS_NOTICKS,
 };
-
-const TBM_GETPOS: u32 = 0x0400;
-const EM_SETPASSWORDCHAR: u32 = 0x00CC;
-const SS_LEFT: u32 = 0x0000;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_F10, VK_F9,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, KillTimer, MessageBoxW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
     SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
     CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, ICONINFO, MB_ICONERROR, MB_OK,
-    MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE,
-    SW_SHOW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, ICONINFO, MB_ICONERROR, MB_OK, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_HSCROLL, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     WS_VSCROLL,
 };
+
+const TBM_GETPOS: u32 = 0x0400;
+const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const SS_LEFT: u32 = 0x0000;
 
 // Palette (Dark Slate)
 const COL_BG: COLORREF = COLORREF(0x001C_1613); // #13161C (BGR)
@@ -104,14 +104,16 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const TIMER_TELEMETRY: usize = 1;
 const HOTKEY_LIVE: i32 = 1;
 const HOTKEY_MIC: i32 = 2;
-
 const SIZE_MINIMIZED: usize = 1;
 
+// Separate immutable paint/style resources from mutable app state so synchronous
+// Win32 callbacks (WM_CTLCOLOR*, WM_DRAWITEM) can NEVER cause a RefCell borrow conflict.
 thread_local! {
+    static UI_STYLE: RefCell<Option<UiStyle>> = const { RefCell::new(None) };
     static APP_STATE: RefCell<Option<AppUi>> = const { RefCell::new(None) };
 }
 
-struct GdiResources {
+struct UiStyle {
     brush_bg: HBRUSH,
     brush_card: HBRUSH,
     brush_input: HBRUSH,
@@ -124,9 +126,12 @@ struct GdiResources {
     icon_ready: HICON,
     icon_live: HICON,
     icon_test: HICON,
+    lbl_status: HWND,
+    btn_live_active: AtomicBool,
+    btn_test_active: AtomicBool,
 }
 
-impl Drop for GdiResources {
+impl Drop for UiStyle {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteObject(HGDIOBJ(self.brush_bg.0));
@@ -170,10 +175,66 @@ struct Controls {
     lbl_status: HWND,
 }
 
+/// Deferred Win32 UI updates applied AFTER `APP_STATE` borrow is released.
+#[derive(Default)]
+struct DeferredUi {
+    set_texts: Vec<(HWND, String)>,
+    set_checks: Vec<(HWND, bool)>,
+    repaint_rects: Vec<RECT>,
+    repaint_hwnds: Vec<HWND>,
+    error_popup: Option<String>,
+    hide_to_tray: bool,
+    restore_from_tray: bool,
+    tray_tip: Option<(String, Option<u8>)>,
+    destroy_window: bool,
+}
+
+impl DeferredUi {
+    fn apply(self, main_hwnd: HWND) {
+        unsafe {
+            for (h, checked) in self.set_checks {
+                set_checked(h, checked);
+            }
+            for (h, text) in self.set_texts {
+                set_window_text(h, &text);
+            }
+            for rc in self.repaint_rects {
+                let _ = InvalidateRect(main_hwnd, Some(&rc), false);
+            }
+            for h in self.repaint_hwnds {
+                let _ = InvalidateRect(h, None, false);
+            }
+            if let Some((tip, new_icon_state)) = self.tray_tip {
+                update_tray_icon(main_hwnd, &tip, new_icon_state);
+            }
+            if self.hide_to_tray {
+                let _ = ShowWindow(main_hwnd, SW_HIDE);
+                let _ = SetTimer(main_hwnd, TIMER_TELEMETRY, 1500, None);
+            }
+            if self.restore_from_tray {
+                let _ = SetTimer(main_hwnd, TIMER_TELEMETRY, 250, None);
+                let _ = ShowWindow(main_hwnd, SW_RESTORE);
+                let _ = ShowWindow(main_hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(main_hwnd);
+            }
+            if let Some(err) = self.error_popup {
+                let wide_msg = to_wide(&err);
+                MessageBoxW(
+                    main_hwnd,
+                    PCWSTR(wide_msg.as_ptr()),
+                    w!("StreamFry"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            if self.destroy_window {
+                let _ = DestroyWindow(main_hwnd);
+            }
+        }
+    }
+}
+
 struct AppUi {
-    hwnd: HWND,
     dpi: u32,
-    gdi: GdiResources,
     ctrls: Controls,
     config: AppConfig,
     hardware: HardwareInfo,
@@ -185,6 +246,9 @@ struct AppUi {
     in_tray: bool,
     tray_added: bool,
     last_tray_state: u8,
+    last_live_label: String,
+    last_test_label: String,
+    last_status_label: String,
     quitting: bool,
 }
 
@@ -274,21 +338,21 @@ impl AppUi {
             .store(self.config.mic_noise_gate, Ordering::Relaxed);
     }
 
-    fn load_platform_fields(&mut self, platform: Platform) {
+    fn load_platform_fields(&mut self, platform: Platform, ui: &mut DeferredUi) {
         self.config.platform = platform;
         let url = self.config.ingest_url(platform);
         let key = self.config.get_stream_key(platform);
-        set_window_text(self.ctrls.edit_url, &url);
-        set_window_text(self.ctrls.edit_key, &key);
+        ui.set_texts.push((self.ctrls.edit_url, url));
+        ui.set_texts.push((self.ctrls.edit_key, key));
     }
 
-    fn toggle_live_stream(&mut self, from_hotkey: bool) {
+    fn toggle_live_stream(&mut self, from_hotkey: bool, ui: &mut DeferredUi) {
         if self.engine.is_active() {
             self.engine.stop();
             if from_hotkey && self.config.beep_on_hotkey {
                 play_beep(440, 90);
             }
-            self.refresh_telemetry();
+            self.collect_telemetry_updates(ui);
             return;
         }
 
@@ -296,9 +360,11 @@ impl AppUi {
         let _ = self.config.save();
 
         let Some(ffmpeg_path) = self.hardware.ffmpeg_path.clone() else {
-            self.show_error(
-                "FFmpeg was not found in PATH or beside streamfry.exe.\nInstall via: winget install Gyan.FFmpeg",
-            );
+            let msg = "FFmpeg was not found in PATH or beside streamfry.exe.\nInstall via: winget install Gyan.FFmpeg";
+            ui.set_texts
+                .push((self.ctrls.lbl_status, msg.to_string()));
+            self.last_status_label = msg.to_string();
+            ui.error_popup = Some(msg.to_string());
             return;
         };
 
@@ -310,10 +376,10 @@ impl AppUi {
                 if from_hotkey && self.config.beep_on_hotkey {
                     play_beep(280, 150);
                 }
+                ui.set_texts.push((self.ctrls.lbl_status, msg.clone()));
+                self.last_status_label = msg.clone();
                 if !self.in_tray {
-                    self.show_error(&msg);
-                } else {
-                    set_window_text(self.ctrls.lbl_status, &msg);
+                    ui.error_popup = Some(msg);
                 }
                 return;
             }
@@ -336,20 +402,22 @@ impl AppUi {
         };
 
         if let Err(e) = self.engine.start(job, Arc::clone(&self.audio_controls)) {
-            self.show_error(&e);
+            ui.set_texts.push((self.ctrls.lbl_status, e.clone()));
+            self.last_status_label = e.clone();
+            ui.error_popup = Some(e);
             return;
         }
 
         if from_hotkey && self.config.beep_on_hotkey {
             play_beep(880, 80);
         }
-        self.refresh_telemetry();
+        self.collect_telemetry_updates(ui);
     }
 
-    fn toggle_local_test(&mut self) {
+    fn toggle_local_test(&mut self, ui: &mut DeferredUi) {
         if self.engine.is_active() {
             self.engine.stop();
-            self.refresh_telemetry();
+            self.collect_telemetry_updates(ui);
             return;
         }
 
@@ -357,7 +425,8 @@ impl AppUi {
         let _ = self.config.save();
 
         let Some(ffmpeg_path) = self.hardware.ffmpeg_path.clone() else {
-            self.show_error("FFmpeg not found. Install via: winget install Gyan.FFmpeg");
+            let msg = "FFmpeg not found. Install via: winget install Gyan.FFmpeg";
+            ui.error_popup = Some(msg.to_string());
             return;
         };
 
@@ -377,147 +446,119 @@ impl AppUi {
         };
 
         if let Err(e) = self.engine.start(job, Arc::clone(&self.audio_controls)) {
-            self.show_error(&e);
+            ui.error_popup = Some(e);
             return;
         }
-        self.refresh_telemetry();
+        self.collect_telemetry_updates(ui);
     }
 
-    fn toggle_mic_mute(&mut self, from_hotkey: bool) {
+    fn toggle_mic_mute(&mut self, from_hotkey: bool, ui: &mut DeferredUi) {
         let next = !self.config.mic_enabled;
         self.config.mic_enabled = next;
-        set_checked(self.ctrls.chk_mic, next);
+        ui.set_checks.push((self.ctrls.chk_mic, next));
         self.push_audio_atomics();
         let _ = self.config.save();
 
         if from_hotkey && self.config.beep_on_hotkey {
             play_beep(if next { 740 } else { 360 }, 65);
         }
-        set_window_text(
-            self.ctrls.lbl_status,
-            if next {
-                "Microphone unmuted (F10)"
-            } else {
-                "Microphone MUTED (F10)"
-            },
-        );
+        let msg = if next {
+            "Microphone unmuted (F10)"
+        } else {
+            "Microphone MUTED (F10)"
+        };
+        if self.last_status_label != msg {
+            self.last_status_label = msg.to_string();
+            ui.set_texts
+                .push((self.ctrls.lbl_status, msg.to_string()));
+        }
     }
 
-    fn refresh_telemetry(&mut self) {
+    fn collect_telemetry_updates(&mut self, ui: &mut DeferredUi) {
         self.telemetry = self.engine.snapshot();
 
         let active = self.engine.is_active();
         let is_testing = matches!(self.telemetry.state, StreamState::Testing);
+        let live_btn_red = active && !is_testing;
 
-        set_window_text(
-            self.ctrls.btn_go_live,
-            if active && !is_testing {
-                "STOP STREAM (F9)"
-            } else {
-                "GO LIVE (F9)"
-            },
-        );
-        set_window_text(
-            self.ctrls.btn_test,
-            if is_testing {
-                "STOP LOCAL TEST"
-            } else {
-                "Local Test Clip (No Upload)"
-            },
-        );
-        set_window_text(self.ctrls.lbl_status, &self.telemetry.last_message);
-
-        // Update tray icon & tooltip
-        self.update_tray();
-
-        // Only repaint header & meters when window is visible (0% GPU/CPU waste in tray!)
-        if !self.in_tray {
-            unsafe {
-                let hdr = self.header_rect();
-                let _ = InvalidateRect(self.hwnd, Some(&hdr), false);
-                let gm = self.game_meter_rect();
-                let _ = InvalidateRect(self.hwnd, Some(&gm), false);
-                let mm = self.mic_meter_rect();
-                let _ = InvalidateRect(self.hwnd, Some(&mm), false);
-                let _ = InvalidateRect(self.ctrls.btn_go_live, None, false);
-                let _ = InvalidateRect(self.ctrls.btn_test, None, false);
+        // Publish button style atomics so WM_DRAWITEM never touches APP_STATE
+        UI_STYLE.with(|s| {
+            if let Some(st) = s.borrow().as_ref() {
+                st.btn_live_active.store(live_btn_red, Ordering::Relaxed);
+                st.btn_test_active.store(is_testing, Ordering::Relaxed);
             }
-        }
-    }
+        });
 
-    fn update_tray(&mut self) {
-        if !self.tray_added {
-            return;
-        }
-        let (state_code, icon, status_prefix) = match &self.telemetry.state {
-            StreamState::Live => (1u8, self.gdi.icon_live, "LIVE"),
-            StreamState::Testing => (2u8, self.gdi.icon_test, "TEST"),
-            StreamState::Starting | StreamState::Reconnecting => (2u8, self.gdi.icon_test, "CONN"),
-            StreamState::Error(_) => (3u8, self.gdi.icon_live, "ERR"),
-            StreamState::Idle => (0u8, self.gdi.icon_ready, "READY"),
-        };
-
-        let tip = if matches!(self.telemetry.state, StreamState::Live | StreamState::Testing) {
-            format!(
-                "StreamFry {status_prefix} | {} | {:.0} fps | {:.0} kbps | {:.0} MB",
-                format_uptime(self.telemetry.elapsed_secs),
-                self.telemetry.fps,
-                self.telemetry.bitrate_kbps,
-                self.telemetry.total_ram_mb
-            )
+        let live_lbl = if live_btn_red {
+            "STOP STREAM (F9)"
         } else {
-            format!(
-                "StreamFry ({status_prefix}) | RAM {:.0} MB | F9=Live F10=Mic",
-                self.telemetry.total_ram_mb
-            )
+            "GO LIVE (F9)"
         };
+        if self.last_live_label != live_lbl {
+            self.last_live_label = live_lbl.to_string();
+            ui.set_texts
+                .push((self.ctrls.btn_go_live, live_lbl.to_string()));
+            ui.repaint_hwnds.push(self.ctrls.btn_go_live);
+        }
 
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_TIP | if state_code != self.last_tray_state {
-            self.last_tray_state = state_code;
-            NIF_ICON
+        let test_lbl = if is_testing {
+            "STOP LOCAL TEST"
         } else {
-            windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(0)
+            "Local Test Clip (No Upload)"
         };
-        nid.hIcon = icon;
-        write_wide_buf(&mut nid.szTip, &tip);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if self.last_test_label != test_lbl {
+            self.last_test_label = test_lbl.to_string();
+            ui.set_texts
+                .push((self.ctrls.btn_test, test_lbl.to_string()));
+            ui.repaint_hwnds.push(self.ctrls.btn_test);
         }
-    }
 
-    fn hide_to_tray(&mut self) {
-        self.in_tray = true;
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = SetTimer(self.hwnd, TIMER_TELEMETRY, 1500, None);
+        if self.last_status_label != self.telemetry.last_message {
+            self.last_status_label = self.telemetry.last_message.clone();
+            ui.set_texts
+                .push((self.ctrls.lbl_status, self.telemetry.last_message.clone()));
         }
-    }
 
-    fn restore_from_tray(&mut self) {
-        self.in_tray = false;
-        unsafe {
-            let _ = SetTimer(self.hwnd, TIMER_TELEMETRY, 250, None);
-            let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
+        if self.tray_added {
+            let (state_code, status_prefix) = match &self.telemetry.state {
+                StreamState::Live => (1u8, "LIVE"),
+                StreamState::Testing => (2u8, "TEST"),
+                StreamState::Starting | StreamState::Reconnecting => (2u8, "CONN"),
+                StreamState::Error(_) => (3u8, "ERR"),
+                StreamState::Idle => (0u8, "READY"),
+            };
+
+            let tip = if matches!(
+                self.telemetry.state,
+                StreamState::Live | StreamState::Testing
+            ) {
+                format!(
+                    "StreamFry {status_prefix} | {} | {:.0} fps | {:.0} kbps | {:.0} MB",
+                    format_uptime(self.telemetry.elapsed_secs),
+                    self.telemetry.fps,
+                    self.telemetry.bitrate_kbps,
+                    self.telemetry.total_ram_mb
+                )
+            } else {
+                format!(
+                    "StreamFry ({status_prefix}) | RAM {:.0} MB | F9=Live F10=Mic",
+                    self.telemetry.total_ram_mb
+                )
+            };
+
+            let icon_change = if state_code != self.last_tray_state {
+                self.last_tray_state = state_code;
+                Some(state_code)
+            } else {
+                None
+            };
+            ui.tray_tip = Some((tip, icon_change));
         }
-        self.refresh_telemetry();
-    }
 
-    fn show_error(&self, msg: &str) {
-        set_window_text(self.ctrls.lbl_status, msg);
-        let wide_msg = to_wide(msg);
-        unsafe {
-            MessageBoxW(
-                self.hwnd,
-                PCWSTR(wide_msg.as_ptr()),
-                w!("StreamFry"),
-                MB_OK | MB_ICONERROR,
-            );
+        if !self.in_tray {
+            ui.repaint_rects.push(self.header_rect());
+            ui.repaint_rects.push(self.game_meter_rect());
+            ui.repaint_rects.push(self.mic_meter_rect());
         }
     }
 }
@@ -584,15 +625,8 @@ pub fn run_app() {
         let scaled_h = (678 * dpi as i32 + 48) / 96;
         let cx = ((scr_w - scaled_w) / 2).max(20);
         let cy = ((scr_h - scaled_h) / 2).max(20);
-        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-            hwnd,
-            None,
-            cx,
-            cy,
-            scaled_w,
-            scaled_h,
-            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-        );
+        let _ = SetWindowPos(hwnd, None, cx, cy, scaled_w, scaled_h, SWP_NOZORDER);
+        let _ = InvalidateRect(hwnd, None, true);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -623,19 +657,19 @@ unsafe extern "system" fn wnd_proc(
             let hdc = HDC(wparam.0 as *mut _);
             let ctrl = HWND(lparam.0 as *mut _);
             SetBkMode(hdc, TRANSPARENT);
-            let brush = APP_STATE.with(|cell| {
-                let borrow = cell.borrow();
-                if let Some(app) = borrow.as_ref() {
-                    if ctrl == app.ctrls.lbl_status {
-                        SetTextColor(hdc, COL_MUTED);
-                        return app.gdi.brush_bg;
+            let brush = UI_STYLE.with(|cell| {
+                if let Ok(borrow) = cell.try_borrow() {
+                    if let Some(st) = borrow.as_ref() {
+                        if ctrl == st.lbl_status {
+                            SetTextColor(hdc, COL_MUTED);
+                            return st.brush_bg;
+                        }
+                        SetTextColor(hdc, COL_TEXT);
+                        SetBkColor(hdc, COL_CARD);
+                        return st.brush_card;
                     }
-                    SetTextColor(hdc, COL_TEXT);
-                    SetBkColor(hdc, COL_CARD);
-                    app.gdi.brush_card
-                } else {
-                    HBRUSH::default()
                 }
+                HBRUSH::default()
             });
             LRESULT(brush.0 as isize)
         }
@@ -643,10 +677,10 @@ unsafe extern "system" fn wnd_proc(
             let hdc = HDC(wparam.0 as *mut _);
             SetTextColor(hdc, COL_TEXT);
             SetBkColor(hdc, COL_INPUT);
-            let brush = APP_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|a| a.gdi.brush_input)
+            let brush = UI_STYLE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|s| s.brush_input))
                     .unwrap_or_default()
             });
             LRESULT(brush.0 as isize)
@@ -657,17 +691,27 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(1)
         }
         WM_HSCROLL => {
+            let mut ui = DeferredUi::default();
             APP_STATE.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let g_pct = trackbar_pos(app.ctrls.slider_game);
-                    let m_pct = trackbar_pos(app.ctrls.slider_mic);
-                    app.config.game_volume_pct = g_pct;
-                    app.config.mic_volume_pct = m_pct;
-                    set_window_text(app.ctrls.lbl_game_pct, &format!("{g_pct}%"));
-                    set_window_text(app.ctrls.lbl_mic_pct, &format!("{m_pct}%"));
-                    app.push_audio_atomics();
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(app) = borrow.as_mut() {
+                        let g_pct = trackbar_pos(app.ctrls.slider_game);
+                        let m_pct = trackbar_pos(app.ctrls.slider_mic);
+                        if app.config.game_volume_pct != g_pct {
+                            app.config.game_volume_pct = g_pct;
+                            ui.set_texts
+                                .push((app.ctrls.lbl_game_pct, format!("{g_pct}%")));
+                        }
+                        if app.config.mic_volume_pct != m_pct {
+                            app.config.mic_volume_pct = m_pct;
+                            ui.set_texts
+                                .push((app.ctrls.lbl_mic_pct, format!("{m_pct}%")));
+                        }
+                        app.push_audio_atomics();
+                    }
                 }
             });
+            ui.apply(hwnd);
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -678,67 +722,90 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
+            let mut ui = DeferredUi::default();
             APP_STATE.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    match id {
-                        HOTKEY_LIVE => app.toggle_live_stream(true),
-                        HOTKEY_MIC => app.toggle_mic_mute(true),
-                        _ => {}
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(app) = borrow.as_mut() {
+                        match id {
+                            HOTKEY_LIVE => app.toggle_live_stream(true, &mut ui),
+                            HOTKEY_MIC => app.toggle_mic_mute(true, &mut ui),
+                            _ => {}
+                        }
                     }
                 }
             });
+            ui.apply(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_TELEMETRY {
+                let mut ui = DeferredUi::default();
                 APP_STATE.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.refresh_telemetry();
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            app.collect_telemetry_updates(&mut ui);
+                        }
                     }
                 });
+                ui.apply(hwnd);
             }
             LRESULT(0)
         }
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED {
+                let mut ui = DeferredUi::default();
                 APP_STATE.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        if app.config.minimize_to_tray {
-                            app.hide_to_tray();
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            if app.config.minimize_to_tray && !app.in_tray {
+                                app.in_tray = true;
+                                ui.hide_to_tray = true;
+                            }
                         }
                     }
                 });
+                ui.apply(hwnd);
             }
             LRESULT(0)
         }
         WM_TRAY_ICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
+                let mut ui = DeferredUi::default();
                 APP_STATE.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.restore_from_tray();
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            app.in_tray = false;
+                            ui.restore_from_tray = true;
+                            app.collect_telemetry_updates(&mut ui);
+                        }
                     }
                 });
+                ui.apply(hwnd);
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
             }
             LRESULT(0)
         }
         WM_CLOSE => {
-            let should_hide = APP_STATE.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.sync_config_from_ui();
-                    let _ = app.config.save();
-                    if app.config.minimize_to_tray && !app.quitting {
-                        app.hide_to_tray();
-                        return true;
+            let mut ui = DeferredUi::default();
+            APP_STATE.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(app) = borrow.as_mut() {
+                        app.sync_config_from_ui();
+                        let _ = app.config.save();
+                        if app.config.minimize_to_tray && !app.quitting {
+                            app.in_tray = true;
+                            ui.hide_to_tray = true;
+                        } else {
+                            ui.destroy_window = true;
+                        }
+                    } else {
+                        ui.destroy_window = true;
                     }
                 }
-                false
             });
-            if !should_hide {
-                let _ = DestroyWindow(hwnd);
-            }
+            ui.apply(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -759,6 +826,9 @@ unsafe extern "system" fn wnd_proc(
                         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                     }
                 }
+            });
+            UI_STYLE.with(|cell| {
+                let _ = cell.borrow_mut().take();
             });
 
             PostQuitMessage(0);
@@ -784,26 +854,16 @@ unsafe fn init_ui(hwnd: HWND) {
         config.mic_noise_gate,
     ));
 
-    let gdi = GdiResources {
-        brush_bg: CreateSolidBrush(COL_BG),
-        brush_card: CreateSolidBrush(COL_CARD),
-        brush_input: CreateSolidBrush(COL_INPUT),
-        brush_border: CreateSolidBrush(COL_BORDER),
-        font_title: make_font(s(19), FW_BOLD.0 as i32),
-        font_section: make_font(s(13), FW_SEMIBOLD.0 as i32),
-        font_body: make_font(s(14), FW_NORMAL.0 as i32),
-        font_small: make_font(s(12), FW_NORMAL.0 as i32),
-        font_btn: make_font(s(14), FW_BOLD.0 as i32),
-        icon_ready: create_dot_icon(0x10, 0xB9, 0x81),
-        icon_live: create_dot_icon(0xEF, 0x44, 0x44),
-        icon_test: create_dot_icon(0xF5, 0x9E, 0x0B),
-    };
+    let f_title = make_font(s(19), FW_BOLD.0 as i32);
+    let f_section = make_font(s(13), FW_SEMIBOLD.0 as i32);
+    let f_body = make_font(s(14), FW_NORMAL.0 as i32);
+    let f_small = make_font(s(12), FW_NORMAL.0 as i32);
+    let f_btn = make_font(s(14), FW_BOLD.0 as i32);
+    let icon_ready = create_dot_icon(0x10, 0xB9, 0x81);
+    let icon_live = create_dot_icon(0xEF, 0x44, 0x44);
+    let icon_test = create_dot_icon(0xF5, 0x9E, 0x0B);
 
-    let f_body = gdi.font_body;
-    let f_small = gdi.font_small;
-    let f_btn = gdi.font_btn;
-
-    // --- Section 1: Destination (y = 112..246) ---
+    // --- Section 1: Destination ---
     let _ = make_label(hwnd, "Platform", s(30), s(142), s(90), s(22), f_body, 0);
     let combo_platform = make_combo(hwnd, s(124), s(138), s(386), s(180), ID_COMBO_PLATFORM, f_body);
     for p in Platform::ALL {
@@ -836,9 +896,18 @@ unsafe fn init_ui(hwnd: HWND) {
         f_body,
         true,
     );
-    let btn_show_key = make_owner_btn(hwnd, "Show", s(454), s(205), s(56), s(26), ID_BTN_SHOW_KEY, f_small);
+    let btn_show_key = make_owner_btn(
+        hwnd,
+        "Show",
+        s(454),
+        s(205),
+        s(56),
+        s(26),
+        ID_BTN_SHOW_KEY,
+        f_small,
+    );
 
-    // --- Section 2: Zero-Copy Video (y = 258..372) ---
+    // --- Section 2: Zero-Copy Video ---
     let _ = make_label(hwnd, "Quality", s(30), s(286), s(90), s(22), f_body, 0);
     let combo_quality = make_combo(hwnd, s(124), s(282), s(386), s(180), ID_COMBO_QUALITY, f_body);
     for q in QualityPreset::ALL {
@@ -860,7 +929,7 @@ unsafe fn init_ui(hwnd: HWND) {
     }
     combo_set_sel(combo_encoder, config.encoder.to_index());
 
-    // --- Section 3: Native WASAPI Audio (y = 382..502) ---
+    // --- Section 3: Native WASAPI Audio ---
     let chk_game = make_checkbox(
         hwnd,
         "Game Audio",
@@ -947,7 +1016,7 @@ unsafe fn init_ui(hwnd: HWND) {
         config.mic_noise_gate,
     );
 
-    // --- Section 4: Options row (y = 516..554) ---
+    // --- Section 4: Options row ---
     let chk_tray = make_checkbox(
         hwnd,
         "Minimize to Tray",
@@ -993,7 +1062,7 @@ unsafe fn init_ui(hwnd: HWND) {
         config.auto_reconnect,
     );
 
-    // --- Action Buttons (y = 564..606) ---
+    // --- Action Buttons ---
     let btn_go_live = make_owner_btn(
         hwnd,
         "GO LIVE (F9)",
@@ -1032,6 +1101,28 @@ unsafe fn init_ui(hwnd: HWND) {
         ID_LBL_STATUS,
     );
 
+    // Store read-only GDI/style resources first
+    let style_res = UiStyle {
+        brush_bg: CreateSolidBrush(COL_BG),
+        brush_card: CreateSolidBrush(COL_CARD),
+        brush_input: CreateSolidBrush(COL_INPUT),
+        brush_border: CreateSolidBrush(COL_BORDER),
+        font_title: f_title,
+        font_section: f_section,
+        font_body: f_body,
+        font_small: f_small,
+        font_btn: f_btn,
+        icon_ready,
+        icon_live,
+        icon_test,
+        lbl_status,
+        btn_live_active: AtomicBool::new(false),
+        btn_test_active: AtomicBool::new(false),
+    };
+    UI_STYLE.with(|cell| {
+        *cell.borrow_mut() = Some(style_res);
+    });
+
     // Register global hotkeys (F9 = Live toggle, F10 = Mic mute toggle)
     let _ = RegisterHotKey(hwnd, HOTKEY_LIVE, HOT_KEY_MODIFIERS(0), VK_F9.0 as u32);
     let _ = RegisterHotKey(hwnd, HOTKEY_MIC, HOT_KEY_MODIFIERS(0), VK_F10.0 as u32);
@@ -1043,16 +1134,14 @@ unsafe fn init_ui(hwnd: HWND) {
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
-    nid.hIcon = gdi.icon_ready;
+    nid.hIcon = icon_ready;
     write_wide_buf(&mut nid.szTip, "StreamFry (READY) | F9=Live F10=Mic");
     let tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
 
     let _ = SetTimer(hwnd, TIMER_TELEMETRY, 250, None);
 
     let ui = AppUi {
-        hwnd,
         dpi,
-        gdi,
         ctrls: Controls {
             combo_platform,
             edit_url,
@@ -1087,6 +1176,9 @@ unsafe fn init_ui(hwnd: HWND) {
         in_tray: false,
         tray_added,
         last_tray_state: 0,
+        last_live_label: "GO LIVE (F9)".into(),
+        last_test_label: "Local Test Clip (No Upload)".into(),
+        last_status_label: initial_status,
         quitting: false,
     };
 
@@ -1096,35 +1188,51 @@ unsafe fn init_ui(hwnd: HWND) {
 }
 
 unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
+    let mut ui = DeferredUi::default();
+    let mut toggle_mask: Option<(HWND, usize)> = None;
+
     match id as usize {
         ID_TRAY_SHOW => {
             APP_STATE.with(|c| {
-                if let Some(app) = c.borrow_mut().as_mut() {
-                    app.restore_from_tray();
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.in_tray = false;
+                        ui.restore_from_tray = true;
+                        app.collect_telemetry_updates(&mut ui);
+                    }
                 }
             });
+            ui.apply(hwnd);
             return;
         }
         ID_TRAY_TOGGLE_LIVE => {
             APP_STATE.with(|c| {
-                if let Some(app) = c.borrow_mut().as_mut() {
-                    app.toggle_live_stream(false);
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.toggle_live_stream(false, &mut ui);
+                    }
                 }
             });
+            ui.apply(hwnd);
             return;
         }
         ID_TRAY_TOGGLE_MIC => {
             APP_STATE.with(|c| {
-                if let Some(app) = c.borrow_mut().as_mut() {
-                    app.toggle_mic_mute(false);
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.toggle_mic_mute(false, &mut ui);
+                    }
                 }
             });
+            ui.apply(hwnd);
             return;
         }
         ID_TRAY_QUIT => {
             APP_STATE.with(|c| {
-                if let Some(app) = c.borrow_mut().as_mut() {
-                    app.quitting = true;
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.quitting = true;
+                    }
                 }
             });
             let _ = DestroyWindow(hwnd);
@@ -1134,14 +1242,15 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
     }
 
     APP_STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
         let Some(app) = borrow.as_mut() else {
             return;
         };
 
         match id {
             ID_COMBO_PLATFORM if notif == CBN_SELCHANGE => {
-                // Save current platform edits before switching
                 let prev = app.config.platform;
                 let url = get_window_text(app.ctrls.edit_url);
                 let key = get_window_text(app.ctrls.edit_key);
@@ -1149,23 +1258,19 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
                 app.config.set_stream_key(prev, &key);
 
                 let idx = combo_get_sel(app.ctrls.combo_platform);
-                app.load_platform_fields(Platform::from_index(idx));
+                app.load_platform_fields(Platform::from_index(idx), &mut ui);
                 let _ = app.config.save();
             }
             ID_BTN_SHOW_KEY => {
                 app.key_visible = !app.key_visible;
                 let mask_char = if app.key_visible { 0usize } else { '•' as usize };
-                let _ = SendMessageW(
-                    app.ctrls.edit_key,
-                    EM_SETPASSWORDCHAR,
-                    WPARAM(mask_char),
-                    LPARAM(0),
-                );
-                set_window_text(
+                toggle_mask = Some((app.ctrls.edit_key, mask_char));
+                ui.set_texts.push((
                     app.ctrls.btn_show_key,
-                    if app.key_visible { "Hide" } else { "Show" },
-                );
-                let _ = InvalidateRect(app.ctrls.edit_key, None, true);
+                    if app.key_visible { "Hide" } else { "Show" }.to_string(),
+                ));
+                ui.repaint_hwnds.push(app.ctrls.edit_key);
+                ui.repaint_hwnds.push(app.ctrls.btn_show_key);
             }
             ID_CHK_GAME_AUDIO
             | ID_CHK_MIC_AUDIO
@@ -1184,13 +1289,48 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
                 let _ = app.config.save();
             }
             ID_BTN_GO_LIVE => {
-                app.toggle_live_stream(false);
+                app.toggle_live_stream(false, &mut ui);
             }
             ID_BTN_TEST => {
-                app.toggle_local_test();
+                app.toggle_local_test(&mut ui);
             }
             _ => {}
         }
+    });
+
+    if let Some((edit_key, mask_char)) = toggle_mask {
+        let _ = SendMessageW(edit_key, EM_SETPASSWORDCHAR, WPARAM(mask_char), LPARAM(0));
+    }
+    ui.apply(hwnd);
+}
+
+unsafe fn update_tray_icon(hwnd: HWND, tip: &str, icon_state: Option<u8>) {
+    UI_STYLE.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return;
+        };
+        let Some(st) = borrow.as_ref() else {
+            return;
+        };
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_TIP
+            | if icon_state.is_some() {
+                NIF_ICON
+            } else {
+                NOTIFY_ICON_DATA_FLAGS(0)
+            };
+        if let Some(code) = icon_state {
+            nid.hIcon = match code {
+                1 | 3 => st.icon_live,
+                2 => st.icon_test,
+                _ => st.icon_ready,
+            };
+        }
+        write_wide_buf(&mut nid.szTip, tip);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     });
 }
 
@@ -1198,146 +1338,156 @@ unsafe fn paint_window(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
 
-    APP_STATE.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(app) = borrow.as_ref() else {
+    UI_STYLE.with(|style_cell| {
+        let Ok(style_b) = style_cell.try_borrow() else {
             return;
         };
-        let s = |px: i32| app.s(px);
+        let Some(st) = style_b.as_ref() else {
+            return;
+        };
 
-        // Background
-        FillRect(hdc, &ps.rcPaint, app.gdi.brush_bg);
+        // Always fill background cleanly
+        FillRect(hdc, &ps.rcPaint, st.brush_bg);
 
-        // Draw cards
-        let cards = [
-            (s(16), s(14), s(524), s(98), None), // Header
-            (s(16), s(110), s(524), s(246), Some("STREAM DESTINATION")),
-            (s(16), s(256), s(524), s(354), Some("ZERO-COPY GPU VIDEO")),
-            (s(16), s(364), s(524), s(512), Some("NATIVE WASAPI AUDIO MIXER")),
-            (s(16), s(518), s(524), s(554), None), // Options bar
-        ];
+        APP_STATE.with(|app_cell| {
+            let Ok(app_b) = app_cell.try_borrow() else {
+                return;
+            };
+            let Some(app) = app_b.as_ref() else {
+                return;
+            };
+            let s = |px: i32| app.s(px);
 
-        let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let old_brush = SelectObject(hdc, HGDIOBJ(app.gdi.brush_card.0));
-        let radius = s(8);
+            let cards = [
+                (s(16), s(14), s(524), s(98), None),
+                (s(16), s(110), s(524), s(246), Some("STREAM DESTINATION")),
+                (s(16), s(256), s(524), s(354), Some("ZERO-COPY GPU VIDEO")),
+                (s(16), s(364), s(524), s(512), Some("NATIVE WASAPI AUDIO MIXER")),
+                (s(16), s(518), s(524), s(554), None),
+            ];
 
-        for (l, t, r, b, title) in cards {
-            let _ = RoundRect(hdc, l, t, r, b, radius, radius);
-            if let Some(lbl) = title {
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COL_MUTED);
-                let _ = SelectObject(hdc, HGDIOBJ(app.gdi.font_section.0));
-                let mut rc = RECT {
-                    left: l + s(14),
-                    top: t + s(8),
-                    right: r - s(14),
-                    bottom: t + s(26),
-                };
-                let mut wide = to_wide(lbl);
-                DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE);
+            let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let old_brush = SelectObject(hdc, HGDIOBJ(st.brush_card.0));
+            let radius = s(8);
+
+            for (l, t, r, b, title) in cards {
+                let _ = RoundRect(hdc, l, t, r, b, radius, radius);
+                if let Some(lbl) = title {
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, COL_MUTED);
+                    let _ = SelectObject(hdc, HGDIOBJ(st.font_section.0));
+                    let mut rc = RECT {
+                        left: l + s(14),
+                        top: t + s(8),
+                        right: r - s(14),
+                        bottom: t + s(26),
+                    };
+                    let mut wide = to_wide(lbl);
+                    DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE);
+                }
             }
-        }
 
-        // --- Paint Header Telemetry ---
-        SetBkMode(hdc, TRANSPARENT);
-        let _ = SelectObject(hdc, HGDIOBJ(app.gdi.font_title.0));
-        SetTextColor(hdc, COL_TEXT);
-        let mut rc_title = RECT {
-            left: s(30),
-            top: s(22),
-            right: s(320),
-            bottom: s(48),
-        };
-        let mut w_title = to_wide("StreamFry");
-        DrawTextW(hdc, &mut w_title, &mut rc_title, DT_LEFT | DT_SINGLELINE);
+            // Header title & hardware summary
+            SetBkMode(hdc, TRANSPARENT);
+            let _ = SelectObject(hdc, HGDIOBJ(st.font_title.0));
+            SetTextColor(hdc, COL_TEXT);
+            let mut rc_title = RECT {
+                left: s(30),
+                top: s(22),
+                right: s(320),
+                bottom: s(48),
+            };
+            let mut w_title = to_wide("StreamFry");
+            DrawTextW(hdc, &mut w_title, &mut rc_title, DT_LEFT | DT_SINGLELINE);
 
-        let _ = SelectObject(hdc, HGDIOBJ(app.gdi.font_small.0));
-        SetTextColor(hdc, COL_MUTED);
-        let mut rc_hw = RECT {
-            left: s(30),
-            top: s(48),
-            right: s(400),
-            bottom: s(68),
-        };
-        let mut w_hw = to_wide(&app.hardware.summary_line());
-        DrawTextW(
-            hdc,
-            &mut w_hw,
-            &mut rc_hw,
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+            let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
+            SetTextColor(hdc, COL_MUTED);
+            let mut rc_hw = RECT {
+                left: s(30),
+                top: s(48),
+                right: s(400),
+                bottom: s(68),
+            };
+            let mut w_hw = to_wide(&app.hardware.summary_line());
+            DrawTextW(
+                hdc,
+                &mut w_hw,
+                &mut rc_hw,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
 
-        // Status Pill
-        let (pill_col, pill_txt) = match &app.telemetry.state {
-            StreamState::Live => (COL_RED, "● LIVE"),
-            StreamState::Testing => (COL_AMBER, "● LOCAL TEST"),
-            StreamState::Starting => (COL_AMBER, "● STARTING"),
-            StreamState::Reconnecting => (COL_AMBER, "● RECONNECTING"),
-            StreamState::Error(_) => (COL_RED, "● ERROR"),
-            StreamState::Idle => (COL_GREEN, "● READY"),
-        };
-        let pill_brush = CreateSolidBrush(pill_col);
-        let pill_pen = CreatePen(PS_SOLID, 1, pill_col);
-        let _ = SelectObject(hdc, HGDIOBJ(pill_brush.0));
-        let _ = SelectObject(hdc, HGDIOBJ(pill_pen.0));
-        let _ = RoundRect(hdc, s(404), s(24), s(512), s(48), s(12), s(12));
-        let _ = SelectObject(hdc, HGDIOBJ(app.gdi.font_small.0));
-        SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-        let mut rc_pill = RECT {
-            left: s(404),
-            top: s(24),
-            right: s(512),
-            bottom: s(48),
-        };
-        let mut w_pill = to_wide(pill_txt);
-        DrawTextW(
-            hdc,
-            &mut w_pill,
-            &mut rc_pill,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        let _ = SelectObject(hdc, old_brush);
-        let _ = SelectObject(hdc, old_pen);
-        let _ = DeleteObject(HGDIOBJ(pill_brush.0));
-        let _ = DeleteObject(HGDIOBJ(pill_pen.0));
-        let _ = DeleteObject(HGDIOBJ(pen.0));
+            // Status Pill
+            let (pill_col, pill_txt) = match &app.telemetry.state {
+                StreamState::Live => (COL_RED, "● LIVE"),
+                StreamState::Testing => (COL_AMBER, "● LOCAL TEST"),
+                StreamState::Starting => (COL_AMBER, "● STARTING"),
+                StreamState::Reconnecting => (COL_AMBER, "● RECONNECTING"),
+                StreamState::Error(_) => (COL_RED, "● ERROR"),
+                StreamState::Idle => (COL_GREEN, "● READY"),
+            };
+            let pill_brush = CreateSolidBrush(pill_col);
+            let pill_pen = CreatePen(PS_SOLID, 1, pill_col);
+            let _ = SelectObject(hdc, HGDIOBJ(pill_brush.0));
+            let _ = SelectObject(hdc, HGDIOBJ(pill_pen.0));
+            let _ = RoundRect(hdc, s(404), s(24), s(512), s(48), s(12), s(12));
+            let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
+            SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+            let mut rc_pill = RECT {
+                left: s(404),
+                top: s(24),
+                right: s(512),
+                bottom: s(48),
+            };
+            let mut w_pill = to_wide(pill_txt);
+            DrawTextW(
+                hdc,
+                &mut w_pill,
+                &mut rc_pill,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = SelectObject(hdc, old_brush);
+            let _ = SelectObject(hdc, old_pen);
+            let _ = DeleteObject(HGDIOBJ(pill_brush.0));
+            let _ = DeleteObject(HGDIOBJ(pill_pen.0));
+            let _ = DeleteObject(HGDIOBJ(pen.0));
 
-        // Live stats bar inside header
-        let stats_line = format!(
-            "Time: {}    |    {:.1} fps    |    {:.0} kbps    |    Drop: {}    |    RAM: {:.1} MB",
-            format_uptime(app.telemetry.elapsed_secs),
-            app.telemetry.fps,
-            app.telemetry.bitrate_kbps,
-            app.telemetry.dropped_frames,
-            app.telemetry.total_ram_mb
-        );
-        let _ = SelectObject(hdc, HGDIOBJ(app.gdi.font_small.0));
-        SetTextColor(hdc, COL_TEXT);
-        let mut rc_stats = RECT {
-            left: s(30),
-            top: s(72),
-            right: s(512),
-            bottom: s(92),
-        };
-        let mut w_stats = to_wide(&stats_line);
-        DrawTextW(hdc, &mut w_stats, &mut rc_stats, DT_LEFT | DT_SINGLELINE);
+            // Live stats bar inside header
+            let stats_line = format!(
+                "Time: {}    |    {:.1} fps    |    {:.0} kbps    |    Drop: {}    |    RAM: {:.1} MB",
+                format_uptime(app.telemetry.elapsed_secs),
+                app.telemetry.fps,
+                app.telemetry.bitrate_kbps,
+                app.telemetry.dropped_frames,
+                app.telemetry.total_ram_mb
+            );
+            let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
+            SetTextColor(hdc, COL_TEXT);
+            let mut rc_stats = RECT {
+                left: s(30),
+                top: s(72),
+                right: s(512),
+                bottom: s(92),
+            };
+            let mut w_stats = to_wide(&stats_line);
+            DrawTextW(hdc, &mut w_stats, &mut rc_stats, DT_LEFT | DT_SINGLELINE);
 
-        // Audio level meters
-        draw_meter(
-            hdc,
-            app.game_meter_rect(),
-            app.audio_controls.game_peak(),
-            app.gdi.brush_input,
-            app.gdi.brush_border,
-        );
-        draw_meter(
-            hdc,
-            app.mic_meter_rect(),
-            app.audio_controls.mic_peak(),
-            app.gdi.brush_input,
-            app.gdi.brush_border,
-        );
+            // Audio level meters
+            draw_meter(
+                hdc,
+                app.game_meter_rect(),
+                app.audio_controls.game_peak(),
+                st.brush_input,
+                st.brush_border,
+            );
+            draw_meter(
+                hdc,
+                app.mic_meter_rect(),
+                app.audio_controls.mic_peak(),
+                st.brush_input,
+                st.brush_border,
+            );
+        });
     });
 
     let _ = EndPaint(hwnd, &ps);
@@ -1379,25 +1529,24 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
     let hdc = dis.hDC;
     let rc = dis.rcItem;
 
-    APP_STATE.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(app) = borrow.as_ref() else {
+    UI_STYLE.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return;
+        };
+        let Some(st) = borrow.as_ref() else {
             return;
         };
 
-        let active = app.engine.is_active();
-        let is_testing = matches!(app.telemetry.state, StreamState::Testing);
-
         let bg_col = match id {
             ID_BTN_GO_LIVE => {
-                if active && !is_testing {
+                if st.btn_live_active.load(Ordering::Relaxed) {
                     COL_RED
                 } else {
                     COL_BLUE
                 }
             }
             ID_BTN_TEST => {
-                if is_testing {
+                if st.btn_test_active.load(Ordering::Relaxed) {
                     COL_AMBER
                 } else {
                     COL_BTN_SEC
@@ -1418,9 +1567,9 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
 
         let label = get_window_text(dis.hwndItem);
         let font = if id == ID_BTN_GO_LIVE {
-            app.gdi.font_btn
+            st.font_btn
         } else {
-            app.gdi.font_small
+            st.font_small
         };
         let _ = SelectObject(hdc, HGDIOBJ(font.0));
         SetBkMode(hdc, TRANSPARENT);
@@ -1442,11 +1591,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     };
 
     let (is_live, mic_on) = APP_STATE.with(|c| {
-        if let Some(app) = c.borrow().as_ref() {
-            (app.engine.is_active(), app.config.mic_enabled)
-        } else {
-            (false, true)
-        }
+        c.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|a| (a.engine.is_active(), a.config.mic_enabled)))
+            .unwrap_or((false, true))
     });
 
     let live_txt = to_wide(if is_live {
@@ -1555,7 +1703,8 @@ unsafe fn make_edit(
     password: bool,
 ) -> HWND {
     let wide = to_wide(text);
-    let mut st = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+    let mut st =
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
     if password {
         st |= WINDOW_STYLE(ES_PASSWORD as u32);
     }
@@ -1702,7 +1851,6 @@ unsafe fn make_trackbar(
         None,
     )
     .unwrap_or_default();
-    // Range 0..200%
     let range = (200isize << 16) | 0;
     let _ = SendMessageW(hwnd, TBM_SETRANGE, WPARAM(1), LPARAM(range));
     let _ = SendMessageW(hwnd, TBM_SETPOS, WPARAM(1), LPARAM(pos.min(200) as isize));
@@ -1720,7 +1868,6 @@ unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
             let dy = y as f32 - cy;
             let dist = (dx * dx + dy * dy).sqrt();
             if dist <= 6.2 {
-                // Dark ring around bright core
                 let (pr, pg, pb) = if dist > 5.0 { (20, 24, 32) } else { (r, g, b) };
                 pixels[y * size + x] =
                     (0xFFu32 << 24) | ((pr as u32) << 16) | ((pg as u32) << 8) | (pb as u32);
@@ -1758,7 +1905,12 @@ unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
 fn combo_add(hwnd: HWND, text: &str) {
     let wide = to_wide(text);
     unsafe {
-        let _ = SendMessageW(hwnd, CB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
+        let _ = SendMessageW(
+            hwnd,
+            CB_ADDSTRING,
+            WPARAM(0),
+            LPARAM(wide.as_ptr() as isize),
+        );
     }
 }
 
@@ -1781,7 +1933,12 @@ fn is_checked(hwnd: HWND) -> bool {
 
 fn set_checked(hwnd: HWND, checked: bool) {
     unsafe {
-        let _ = SendMessageW(hwnd, BM_SETCHECK, WPARAM(if checked { 1 } else { 0 }), LPARAM(0));
+        let _ = SendMessageW(
+            hwnd,
+            BM_SETCHECK,
+            WPARAM(if checked { 1 } else { 0 }),
+            LPARAM(0),
+        );
     }
 }
 
