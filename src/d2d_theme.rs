@@ -21,30 +21,39 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-// Obsidian Shadcn / Linear Dark Theme Tokens
-pub const C_BG: D2D1_COLOR_F = rgb(0x09, 0x09, 0x0B); // #09090B main canvas
-pub const C_SIDEBAR: D2D1_COLOR_F = rgb(0x0C, 0x0C, 0x0F); // #0C0C0F left rail
+// WCAG AA-verified Obsidian Dark Design Tokens (4.5:1+ body & secondary text contrast)
+pub const C_BG: D2D1_COLOR_F = rgb(0x09, 0x09, 0x0B); // #09090B canvas
+pub const C_SIDEBAR: D2D1_COLOR_F = rgb(0x0C, 0x0C, 0x0F); // #0C0C0F navigation rail
 pub const C_CARD: D2D1_COLOR_F = rgb(0x12, 0x12, 0x16); // #121216 elevated card
-pub const C_CARD_INNER: D2D1_COLOR_F = rgb(0x0D, 0x0D, 0x10); // #0D0D10 inset well
-pub const C_ELEVATED: D2D1_COLOR_F = rgb(0x1B, 0x1B, 0x21); // #1B1B21 active pill / hover
-pub const C_HOVER: D2D1_COLOR_F = rgb(0x16, 0x16, 0x1C); // #16161C subtle hover
-pub const C_BORDER: D2D1_COLOR_F = rgb(0x21, 0x21, 0x28); // #212128 razor-thin card border
-pub const C_BORDER_STRONG: D2D1_COLOR_F = rgb(0x32, 0x32, 0x3D); // #32323D focus/active border
-pub const C_TEXT: D2D1_COLOR_F = rgb(0xFA, 0xFA, 0xFA); // #FAFAFA crisp white
-pub const C_TEXT_SEC: D2D1_COLOR_F = rgb(0xA1, 0xA1, 0xAA); // #A1A1AA secondary gray
-pub const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x6E, 0x6E, 0x78); // #6E6E78 muted caption
-pub const C_WHITE_BTN: D2D1_COLOR_F = rgb(0xFA, 0xFA, 0xFA); // #FAFAFA primary CTA pill
-pub const C_WHITE_BTN_FG: D2D1_COLOR_F = rgb(0x09, 0x09, 0x0B); // #09090B dark CTA label
-pub const C_GREEN: D2D1_COLOR_F = rgb(0x22, 0xC5, 0x5E); // #22C55E emerald positive
-pub const C_GREEN_BG: D2D1_COLOR_F = rgb(0x0F, 0x26, 0x18); // #0F2618 subtle emerald pill
-pub const C_RED: D2D1_COLOR_F = rgb(0xEF, 0x44, 0x44); // #EF4444 live/record red
-pub const C_RED_BG: D2D1_COLOR_F = rgb(0x2B, 0x13, 0x16); // #2B1316 subtle red pill
-pub const C_AMBER: D2D1_COLOR_F = rgb(0xF5, 0x9E, 0x0B); // #F59E0B amber warning
-pub const C_AMBER_BG: D2D1_COLOR_F = rgb(0x2A, 0x1F, 0x0D); // #2A1F0D subtle amber pill
-pub const C_TRACK: D2D1_COLOR_F = rgb(0x27, 0x27, 0x30); // #272730 slider/toggle off track
+pub const C_CARD_INNER: D2D1_COLOR_F = rgb(0x0D, 0x0D, 0x11); // #0D0D11 inset control surface
+pub const C_ELEVATED: D2D1_COLOR_F = rgb(0x1B, 0x1B, 0x22); // #1B1B22 active / popover
+pub const C_HOVER: D2D1_COLOR_F = rgb(0x17, 0x17, 0x1E); // #17171E subtle hover
+pub const C_PRESSED: D2D1_COLOR_F = rgb(0x23, 0x23, 0x2D); // #23232D pressed feedback
+pub const C_BORDER: D2D1_COLOR_F = rgb(0x23, 0x23, 0x2B); // #23232B crisp hairline border
+pub const C_BORDER_STRONG: D2D1_COLOR_F = rgb(0x36, 0x36, 0x42); // #363642 interactive border
+pub const C_TEXT: D2D1_COLOR_F = rgb(0xFA, 0xFA, 0xFA); // #FAFAFA primary (18.4:1)
+pub const C_TEXT_SEC: D2D1_COLOR_F = rgb(0xB8, 0xB8, 0xC2); // #B8B8C2 secondary (9.5:1)
+pub const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x8E, 0x8E, 0x9B); // #8E8E9B muted label (5.8:1)
+pub const C_TEXT_DISABLED: D2D1_COLOR_F = rgb(0x5A, 0x5A, 0x66); // #5A5A66 disabled state
+pub const C_WHITE_BTN: D2D1_COLOR_F = rgb(0xFA, 0xFA, 0xFA); // #FAFAFA primary CTA
+pub const C_WHITE_HOVER: D2D1_COLOR_F = rgb(0xE6, 0xE6, 0xEC); // #E6E6EC CTA hover
+pub const C_WHITE_PRESS: D2D1_COLOR_F = rgb(0xD2, 0xD2, 0xDC); // #D2D2DC CTA pressed
+pub const C_WHITE_BTN_FG: D2D1_COLOR_F = rgb(0x09, 0x09, 0x0B); // #09090B dark CTA ink
+pub const C_GREEN: D2D1_COLOR_F = rgb(0x22, 0xC5, 0x5E); // #22C55E emerald ready/active
+pub const C_GREEN_BG: D2D1_COLOR_F = rgb(0x0E, 0x27, 0x18); // #0E2718 emerald tint
+pub const C_RED: D2D1_COLOR_F = rgb(0xEF, 0x44, 0x44); // #EF4444 live/record crimson
+pub const C_RED_HOVER: D2D1_COLOR_F = rgb(0xDC, 0x26, 0x26); // #DC2626 red hover
+pub const C_RED_BG: D2D1_COLOR_F = rgb(0x2C, 0x12, 0x16); // #2C1216 red tint
+pub const C_AMBER: D2D1_COLOR_F = rgb(0xF5, 0x9E, 0x0B); // #F59E0B amber status
+pub const C_AMBER_BG: D2D1_COLOR_F = rgb(0x2B, 0x1F, 0x0C); // #2B1F0C amber tint
+pub const C_TRACK: D2D1_COLOR_F = rgb(0x2A, 0x2A, 0x35); // #2A2A35 slider/toggle off
 pub const C_METER_G_DIM: D2D1_COLOR_F = rgb(0x16, 0x2A, 0x1E);
 pub const C_METER_Y_DIM: D2D1_COLOR_F = rgb(0x2C, 0x24, 0x12);
 pub const C_METER_R_DIM: D2D1_COLOR_F = rgb(0x2D, 0x16, 0x18);
+pub const C_FOCUS: D2D1_COLOR_F = rgba(0xFA, 0xFA, 0xFA, 0.82);
+pub const C_SHADOW_1: D2D1_COLOR_F = rgba(0x00, 0x00, 0x00, 0.55);
+pub const C_SHADOW_2: D2D1_COLOR_F = rgba(0x00, 0x00, 0x00, 0.25);
+pub const C_SCRIM_PILL: D2D1_COLOR_F = rgba(0x09, 0x09, 0x0B, 0.78);
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -52,6 +61,15 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
         g: g as f32 / 255.0,
         b: b as f32 / 255.0,
         a: 1.0,
+    }
+}
+
+pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
     }
 }
 
@@ -71,7 +89,7 @@ pub struct D2dRenderer {
     brush: ID2D1SolidColorBrush,
     pub preview_bmp: ID2D1Bitmap,
     pub fmt_page_title: IDWriteTextFormat,
-    pub fmt_kpi: IDWriteTextFormat,
+    pub fmt_metric: IDWriteTextFormat,
     pub fmt_card_title: IDWriteTextFormat,
     pub fmt_body: IDWriteTextFormat,
     pub fmt_body_med: IDWriteTextFormat,
@@ -133,14 +151,14 @@ impl D2dRenderer {
                 .map_err(|e| format!("CreateBitmap failed: {e}"))?;
 
             let fmt_page_title = make_fmt(&dwrite, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-            let fmt_kpi = make_fmt(&dwrite, 24.0, DWRITE_FONT_WEIGHT_BOLD)?;
+            let fmt_metric = make_fmt(&dwrite, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
             let fmt_card_title = make_fmt(&dwrite, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-            let fmt_body = make_fmt(&dwrite, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let fmt_body_med = make_fmt(&dwrite, 13.0, DWRITE_FONT_WEIGHT_MEDIUM)?;
-            let fmt_body_bold = make_fmt(&dwrite, 13.0, DWRITE_FONT_WEIGHT_BOLD)?;
-            let fmt_small = make_fmt(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let fmt_small_med = make_fmt(&dwrite, 12.0, DWRITE_FONT_WEIGHT_MEDIUM)?;
-            let fmt_micro = make_fmt(&dwrite, 11.0, DWRITE_FONT_WEIGHT_MEDIUM)?;
+            let fmt_body = make_fmt(&dwrite, 13.5, DWRITE_FONT_WEIGHT_NORMAL)?;
+            let fmt_body_med = make_fmt(&dwrite, 13.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
+            let fmt_body_bold = make_fmt(&dwrite, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+            let fmt_small = make_fmt(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL)?;
+            let fmt_small_med = make_fmt(&dwrite, 12.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
+            let fmt_micro = make_fmt(&dwrite, 11.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
 
             Ok(Self {
                 _d2d_factory: d2d_factory,
@@ -149,7 +167,7 @@ impl D2dRenderer {
                 brush,
                 preview_bmp,
                 fmt_page_title,
-                fmt_kpi,
+                fmt_metric,
                 fmt_card_title,
                 fmt_body,
                 fmt_body_med,
@@ -232,6 +250,24 @@ impl D2dRenderer {
     pub fn card(&self, rc: D2D_RECT_F, radius: f32, fill: D2D1_COLOR_F, border: D2D1_COLOR_F) {
         self.fill_rounded(rc, radius, fill);
         self.stroke_rounded(rc, radius, border, 1.0);
+    }
+
+    pub fn popover_shadow(&self, rc: D2D_RECT_F, radius: f32) {
+        self.fill_rounded(
+            rect_f(rc.left - 4.0, rc.top + 2.0, rc.right + 4.0, rc.bottom + 10.0),
+            radius + 4.0,
+            C_SHADOW_2,
+        );
+        self.fill_rounded(
+            rect_f(rc.left - 1.5, rc.top + 1.0, rc.right + 1.5, rc.bottom + 5.0),
+            radius + 2.0,
+            C_SHADOW_1,
+        );
+    }
+
+    pub fn focus_ring(&self, rc: D2D_RECT_F, radius: f32) {
+        let out = rect_f(rc.left - 2.0, rc.top - 2.0, rc.right + 2.0, rc.bottom + 2.0);
+        self.stroke_rounded(out, radius + 2.0, C_FOCUS, 2.0);
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, col: D2D1_COLOR_F) {
@@ -330,17 +366,19 @@ impl D2dRenderer {
         }
     }
 
-    pub fn toggle_switch(&self, rc: D2D_RECT_F, on: bool) {
+    pub fn toggle_switch(&self, rc: D2D_RECT_F, on: bool, hovered: bool) {
         let h = rc.bottom - rc.top;
         let r = h * 0.5;
-        let bg = if on { C_GREEN } else { C_TRACK };
-        self.fill_rounded(rc, r, bg);
-        let knob_r = r - 3.0;
-        let cx = if on {
-            rc.right - r
+        let bg = if on {
+            C_GREEN
+        } else if hovered {
+            C_BORDER_STRONG
         } else {
-            rc.left + r
+            C_TRACK
         };
+        self.fill_rounded(rc, r, bg);
+        let knob_r = r - 2.5;
+        let cx = if on { rc.right - r } else { rc.left + r };
         let cy = (rc.top + rc.bottom) * 0.5;
         self.fill_circle(cx, cy, knob_r, C_TEXT);
     }
@@ -368,120 +406,134 @@ impl D2dRenderer {
         }
     }
 
-    pub fn slider(&self, rc: D2D_RECT_F, frac: f32, enabled: bool) {
+    pub fn slider(&self, rc: D2D_RECT_F, frac: f32, enabled: bool, active_state: bool) {
         let cy = (rc.top + rc.bottom) * 0.5;
         let f = if enabled { frac.clamp(0.0, 1.0) } else { 0.0 };
         let thumb_x = rc.left + (rc.right - rc.left) * f;
+        // Subtle 0 dB unity notch at midpoint (100% volume)
+        let mid_x = (rc.left + rc.right) * 0.5;
+        self.line(mid_x, cy - 5.0, mid_x, cy + 5.0, C_BORDER_STRONG, 1.2);
+
         self.fill_rounded(rect_f(rc.left, cy - 2.0, rc.right, cy + 2.0), 2.0, C_TRACK);
         if thumb_x > rc.left + 1.0 {
             self.fill_rounded(
                 rect_f(rc.left, cy - 2.0, thumb_x, cy + 2.0),
                 2.0,
-                if enabled { C_TEXT } else { C_TEXT_MUTED },
+                if enabled { C_TEXT } else { C_TEXT_DISABLED },
             );
         }
-        self.fill_circle(thumb_x, cy, 6.0, if enabled { C_TEXT } else { C_TEXT_SEC });
+        if active_state && enabled {
+            self.fill_circle(thumb_x, cy, 9.5, rgba(0xFA, 0xFA, 0xFA, 0.14));
+        }
+        self.fill_circle(thumb_x, cy, 6.0, if enabled { C_TEXT } else { C_TEXT_MUTED });
         self.stroke_circle(thumb_x, cy, 6.0, C_BG, 1.5);
     }
 
-    // --- Crisp Lucide-style anti-aliased vector icons ---
-
-    /// Geometric brand mark echoing the reference dashboard's top-left pixel glyph
-    pub fn icon_brand(&self, x: f32, y: f32) {
-        self.fill_rounded(rect_f(x, y, x + 6.0, y + 6.0), 1.5, C_TEXT);
-        self.fill_rounded(rect_f(x + 8.0, y, x + 14.0, y + 6.0), 1.5, C_GREEN);
-        self.fill_rounded(rect_f(x + 4.0, y + 8.0, x + 10.0, y + 14.0), 1.5, C_TEXT);
-    }
-
-    /// 4-square Dashboard / Studio grid icon
-    pub fn icon_grid(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
-        self.stroke_rounded(rect_f(x, y, x + 5.5, y + 5.5), 1.2, col, 1.3);
-        self.stroke_rounded(rect_f(x + 7.5, y, x + 13.0, y + 5.5), 1.2, col, 1.3);
-        self.stroke_rounded(rect_f(x, y + 7.5, x + 5.5, y + 13.0), 1.2, col, 1.3);
-        self.stroke_rounded(rect_f(x + 7.5, y + 7.5, x + 13.0, y + 13.0), 1.2, col, 1.3);
-    }
-
-    /// Monitor / Sources display icon
-    pub fn icon_monitor(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
-        self.stroke_rounded(rect_f(x, y + 1.0, x + 13.5, y + 10.0), 2.0, col, 1.3);
-        self.line(x + 6.75, y + 10.0, x + 6.75, y + 13.0, col, 1.3);
-        self.line(x + 3.5, y + 13.0, x + 10.0, y + 13.0, col, 1.3);
-    }
-
-    /// Equalizer / Audio sliders icon
-    pub fn icon_audio(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
-        self.line(x + 2.0, y + 3.0, x + 2.0, y + 12.0, col, 1.4);
-        self.line(x + 6.75, y + 1.0, x + 6.75, y + 13.5, col, 1.4);
-        self.line(x + 11.5, y + 4.5, x + 11.5, y + 11.0, col, 1.4);
-    }
-
-    /// Settings gear icon
-    pub fn icon_gear(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
-        let cx = x + 6.75;
-        let cy = y + 6.75;
-        self.stroke_circle(cx, cy, 5.2, col, 1.3);
-        self.stroke_circle(cx, cy, 2.0, col, 1.3);
-    }
-
-    /// Camera icon
-    pub fn icon_camera(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
-        self.stroke_rounded(rect_f(x, y + 2.5, x + 9.5, y + 11.0), 2.0, col, 1.3);
-        self.line(x + 9.5, y + 5.5, x + 13.5, y + 3.5, col, 1.3);
-        self.line(x + 13.5, y + 3.5, x + 13.5, y + 10.0, col, 1.3);
-        self.line(x + 13.5, y + 10.0, x + 9.5, y + 8.0, col, 1.3);
-    }
-
-    /// Image / PNG icon
-    pub fn icon_image(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
-        self.stroke_rounded(rect_f(x, y + 1.0, x + 13.5, y + 12.5), 2.0, col, 1.3);
-        self.fill_circle(x + 4.0, y + 4.5, 1.3, col);
-        self.line(x + 2.0, y + 10.5, x + 6.0, y + 7.0, col, 1.2);
-        self.line(x + 6.0, y + 7.0, x + 9.0, y + 9.5, col, 1.2);
-        self.line(x + 9.0, y + 9.5, x + 11.5, y + 6.5, col, 1.2);
-    }
-
-    /// Window frame icon
-    pub fn icon_window(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
-        self.stroke_rounded(rect_f(x, y + 1.5, x + 13.5, y + 12.0), 2.0, col, 1.3);
-        self.line(x, y + 4.8, x + 13.5, y + 4.8, col, 1.2);
-    }
-
-    /// Crisp anti-aliased chevron-down (or up when open) for Shadcn-style dropdowns
-    pub fn icon_chevron(&self, cx: f32, cy: f32, open: bool, col: D2D1_COLOR_F) {
-        let dy = if open { -2.2 } else { 2.2 };
-        self.line(cx - 4.0, cy - dy, cx, cy + dy, col, 1.5);
-        self.line(cx, cy + dy, cx + 4.0, cy - dy, col, 1.5);
-    }
-
-    /// Shadcn-style closed dropdown trigger box
+    /// Shadcn-style closed dropdown trigger box with disabled & interactive states
     pub fn dropdown_trigger(
         &self,
         rc: D2D_RECT_F,
         value: &str,
         open: bool,
         hovered: bool,
+        disabled: bool,
     ) {
-        let border = if open {
+        let border = if disabled {
+            C_BORDER
+        } else if open {
             C_TEXT_SEC
         } else if hovered {
             C_BORDER_STRONG
         } else {
             C_BORDER
         };
-        let bg = if open || hovered { C_HOVER } else { C_CARD_INNER };
+        let bg = if disabled {
+            C_CARD_INNER
+        } else if open {
+            C_ELEVATED
+        } else if hovered {
+            C_HOVER
+        } else {
+            C_CARD_INNER
+        };
         self.card(rc, 8.0, bg, border);
         self.text_left(
             value,
             rect_f(rc.left + 12.0, rc.top, rc.right - 30.0, rc.bottom),
             &self.fmt_small_med,
-            C_TEXT,
+            if disabled { C_TEXT_DISABLED } else { C_TEXT },
         );
         self.icon_chevron(
             rc.right - 16.0,
             (rc.top + rc.bottom) * 0.5,
             open,
-            C_TEXT_SEC,
+            if disabled { C_TEXT_DISABLED } else { C_TEXT_SEC },
         );
+    }
+
+    // --- Consistent 1.5px stroke Lucide-style vector icons ---
+
+    pub fn icon_brand(&self, x: f32, y: f32) {
+        self.fill_rounded(rect_f(x, y, x + 6.0, y + 6.0), 1.5, C_TEXT);
+        self.fill_rounded(rect_f(x + 8.0, y, x + 14.0, y + 6.0), 1.5, C_GREEN);
+        self.fill_rounded(rect_f(x + 4.0, y + 8.0, x + 10.0, y + 14.0), 1.5, C_TEXT);
+    }
+
+    pub fn icon_grid(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
+        self.stroke_rounded(rect_f(x, y, x + 5.5, y + 5.5), 1.2, col, 1.4);
+        self.stroke_rounded(rect_f(x + 7.5, y, x + 13.0, y + 5.5), 1.2, col, 1.4);
+        self.stroke_rounded(rect_f(x, y + 7.5, x + 5.5, y + 13.0), 1.2, col, 1.4);
+        self.stroke_rounded(rect_f(x + 7.5, y + 7.5, x + 13.0, y + 13.0), 1.2, col, 1.4);
+    }
+
+    pub fn icon_monitor(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
+        self.stroke_rounded(rect_f(x, y + 1.0, x + 13.5, y + 10.0), 2.0, col, 1.4);
+        self.line(x + 6.75, y + 10.0, x + 6.75, y + 13.0, col, 1.4);
+        self.line(x + 3.5, y + 13.0, x + 10.0, y + 13.0, col, 1.4);
+    }
+
+    pub fn icon_audio(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
+        self.line(x + 2.0, y + 3.0, x + 2.0, y + 12.0, col, 1.5);
+        self.line(x + 6.75, y + 1.0, x + 6.75, y + 13.5, col, 1.5);
+        self.line(x + 11.5, y + 4.5, x + 11.5, y + 11.0, col, 1.5);
+    }
+
+    pub fn icon_gear(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
+        let cx = x + 6.75;
+        let cy = y + 6.75;
+        self.stroke_circle(cx, cy, 5.2, col, 1.4);
+        self.stroke_circle(cx, cy, 2.0, col, 1.4);
+    }
+
+    pub fn icon_window(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
+        self.stroke_rounded(rect_f(x, y + 1.5, x + 13.5, y + 12.0), 2.0, col, 1.4);
+        self.line(x, y + 4.8, x + 13.5, y + 4.8, col, 1.3);
+    }
+
+    pub fn icon_camera(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
+        self.stroke_rounded(rect_f(x, y + 2.5, x + 9.5, y + 11.0), 2.0, col, 1.4);
+        self.line(x + 9.5, y + 5.5, x + 13.5, y + 3.5, col, 1.4);
+        self.line(x + 13.5, y + 3.5, x + 13.5, y + 10.0, col, 1.4);
+        self.line(x + 13.5, y + 10.0, x + 9.5, y + 8.0, col, 1.4);
+    }
+
+    pub fn icon_image(&self, x: f32, y: f32, col: D2D1_COLOR_F) {
+        self.stroke_rounded(rect_f(x, y + 1.0, x + 13.5, y + 12.5), 2.0, col, 1.4);
+        self.fill_circle(x + 4.0, y + 4.5, 1.3, col);
+        self.line(x + 2.0, y + 10.5, x + 6.0, y + 7.0, col, 1.3);
+        self.line(x + 6.0, y + 7.0, x + 9.0, y + 9.5, col, 1.3);
+        self.line(x + 9.0, y + 9.5, x + 11.5, y + 6.5, col, 1.3);
+    }
+
+    pub fn icon_chevron(&self, cx: f32, cy: f32, open: bool, col: D2D1_COLOR_F) {
+        let dy = if open { -2.2 } else { 2.2 };
+        self.line(cx - 4.0, cy - dy, cx, cy + dy, col, 1.5);
+        self.line(cx, cy + dy, cx + 4.0, cy - dy, col, 1.5);
+    }
+
+    pub fn icon_check(&self, cx: f32, cy: f32, col: D2D1_COLOR_F) {
+        self.line(cx - 4.0, cy + 0.2, cx - 1.2, cy + 3.2, col, 1.6);
+        self.line(cx - 1.2, cy + 3.2, cx + 4.4, cy - 3.0, col, 1.6);
     }
 }
 
