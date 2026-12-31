@@ -1,6 +1,8 @@
 use crate::audio::{AudioCaptureSession, AudioControls, TARGET_SAMPLE_RATE};
-use crate::config::{mask_secret, AspectMode, EncoderKind, QualityPreset};
-use crate::hardware::{detect_screen_resolution, process_ram_mb, self_ram_mb};
+use crate::config::{
+    mask_secret, AspectMode, CaptureMode, EncoderKind, OverlayCorner, OverlaySize, QualityPreset,
+};
+use crate::hardware::{process_ram_mb, self_ram_mb, DisplayInfo};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -66,6 +68,21 @@ pub enum StreamTarget {
 }
 
 #[derive(Debug, Clone)]
+pub struct StreamSources {
+    pub capture_mode: CaptureMode,
+    pub display: DisplayInfo,
+    pub window_title: Option<String>,
+    pub webcam_enabled: bool,
+    pub webcam_name: Option<String>,
+    pub webcam_corner: OverlayCorner,
+    pub webcam_size: OverlaySize,
+    pub image_enabled: bool,
+    pub image_path: Option<PathBuf>,
+    pub image_corner: OverlayCorner,
+    pub image_size: OverlaySize,
+}
+
+#[derive(Debug, Clone)]
 pub struct StreamJobConfig {
     pub ffmpeg_path: PathBuf,
     pub encoder: EncoderKind,
@@ -74,6 +91,7 @@ pub struct StreamJobConfig {
     pub draw_mouse: bool,
     pub auto_reconnect: bool,
     pub mic_device_id: Option<String>,
+    pub sources: StreamSources,
     pub target: StreamTarget,
 }
 
@@ -132,9 +150,19 @@ impl StreamEngine {
         if self.is_active() {
             return Err("Stream is already running.".into());
         }
-        // Clean up any finished previous handle
         if let Some(h) = self.worker.take() {
             let _ = h.join();
+        }
+
+        if job.sources.capture_mode == CaptureMode::Window
+            && job
+                .sources
+                .window_title
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        {
+            return Err("Please select a Window source (or switch to Display Capture).".into());
         }
 
         self.stop_flag.store(false, Ordering::Relaxed);
@@ -216,7 +244,6 @@ fn run_stream_supervisor(
         StreamTarget::LocalTest { .. } => String::new(),
     };
 
-    // Start native WASAPI capture once for the whole streaming session
     let mut audio_session =
         AudioCaptureSession::start(Arc::clone(&audio_controls), job.mic_device_id.clone());
 
@@ -254,7 +281,6 @@ fn run_stream_supervisor(
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        // Parse FFmpeg -progress pipe:1 telemetry on stdout
         let tel_out = Arc::clone(&telemetry);
         let live_flag = is_live;
         let platform_desc = match &job.target {
@@ -311,7 +337,6 @@ fn run_stream_supervisor(
             }
         });
 
-        // Capture stderr errors safely (always masking stream key)
         let last_err = Arc::new(Mutex::new(String::new()));
         let last_err_ref = Arc::clone(&last_err);
         let secret_clone = secret.clone();
@@ -330,14 +355,12 @@ fn run_stream_supervisor(
             }
         });
 
-        // Pump 20ms stereo 48kHz PCM chunks (960 frames) paced against wall clock
-        const CHUNK_FRAMES: usize = (TARGET_SAMPLE_RATE as usize) / 50; // 960 frames = 20ms
+        const CHUNK_FRAMES: usize = (TARGET_SAMPLE_RATE as usize) / 50; // 20ms @ 48kHz
         let mut pcm_bytes = Vec::with_capacity(CHUNK_FRAMES * 2 * 4);
         let pump_origin = Instant::now();
         let mut chunk_index: u64 = 0;
 
         while !stop_flag.load(Ordering::Relaxed) {
-            // Update uptime smoothly even during initial handshake
             if chunk_index % 25 == 0 {
                 if let Ok(mut t) = telemetry.lock() {
                     t.elapsed_secs = session_start.elapsed().as_secs();
@@ -353,15 +376,12 @@ fn run_stream_supervisor(
             let next_deadline = pump_origin + Duration::from_millis(chunk_index * 20);
             let now = Instant::now();
             if next_deadline > now {
-                let wait = next_deadline - now;
-                thread::sleep(wait);
+                thread::sleep(next_deadline - now);
             }
         }
 
-        // Close stdin cleanly so FFmpeg finishes flushing via -shortest
         drop(stdin);
 
-        // Give FFmpeg up to 3 seconds to finish flushing cleanly, then kill if hung
         let wait_start = Instant::now();
         let mut exit_code: Option<i32> = None;
         while wait_start.elapsed() < Duration::from_secs(3) {
@@ -398,7 +418,6 @@ fn run_stream_supervisor(
             break;
         }
 
-        // Unexpected exit (network drop or bad stream key / encoder issue)
         let err_msg = last_err
             .lock()
             .map(|s| s.clone())
@@ -444,39 +463,67 @@ fn build_ddagrab_spec(
     fps: u32,
     draw_mouse: bool,
     aspect: AspectMode,
-    screen_w: u32,
-    screen_h: u32,
+    disp: &DisplayInfo,
 ) -> String {
     let mouse_flag = if draw_mouse { 1 } else { 0 };
-    let mut spec = format!("ddagrab=framerate={fps}:draw_mouse={mouse_flag}");
+    let mut spec = format!(
+        "ddagrab=output_idx={}:framerate={fps}:draw_mouse={mouse_flag}",
+        disp.index
+    );
 
     if aspect == AspectMode::CenterCrop16x9 {
-        let lhs = screen_w * 9;
-        let rhs = screen_h * 16;
+        let lhs = disp.width * 9;
+        let rhs = disp.height * 16;
         if lhs > rhs {
-            // Ultrawide -> crop left/right
-            let crop_w = ((screen_h * 16 / 9) & !1).min(screen_w);
-            let crop_h = screen_h & !1;
-            let ox = (screen_w.saturating_sub(crop_w)) / 2;
-            spec.push_str(&format!(":video_size={crop_w}x{crop_h}:offset_x={ox}:offset_y=0"));
+            let crop_w = ((disp.height * 16 / 9) & !1).min(disp.width);
+            let crop_h = disp.height & !1;
+            let ox = (disp.width.saturating_sub(crop_w)) / 2;
+            spec.push_str(&format!(
+                ":video_size={crop_w}x{crop_h}:offset_x={ox}:offset_y=0"
+            ));
         } else if lhs < rhs {
-            // 16:10 (e.g. 1920x1200) -> center crop top/bottom to exact 16:9
-            let crop_w = screen_w & !1;
-            let crop_h = ((screen_w * 9 / 16) & !1).min(screen_h);
-            let oy = (screen_h.saturating_sub(crop_h)) / 2;
-            spec.push_str(&format!(":video_size={crop_w}x{crop_h}:offset_x=0:offset_y={oy}"));
+            let crop_w = disp.width & !1;
+            let crop_h = ((disp.width * 9 / 16) & !1).min(disp.height);
+            let oy = (disp.height.saturating_sub(crop_h)) / 2;
+            spec.push_str(&format!(
+                ":video_size={crop_w}x{crop_h}:offset_x=0:offset_y={oy}"
+            ));
         }
     }
     spec
 }
 
-fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
+fn overlay_xy_expr(corner: OverlayCorner, margin: u32) -> (String, String) {
+    match corner {
+        OverlayCorner::TopLeft => (format!("{margin}"), format!("{margin}")),
+        OverlayCorner::TopRight => (format!("W-w-{margin}"), format!("{margin}")),
+        OverlayCorner::BottomLeft => (format!("{margin}"), format!("H-h-{margin}")),
+        OverlayCorner::BottomRight => (format!("W-w-{margin}"), format!("H-h-{margin}")),
+        OverlayCorner::FullFrame => ("0".into(), "0".into()),
+    }
+}
+
+pub fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
     let (out_w, out_h) = job.quality.dimensions();
     let fps = job.quality.fps();
     let kbps = job.quality.bitrate_kbps();
-    let gop = fps * 2; // 2-second keyframe interval required by YouTube, Twitch, Facebook
-    let (screen_w, screen_h) = detect_screen_resolution();
-    let dda_spec = build_ddagrab_spec(fps, job.draw_mouse, job.aspect_mode, screen_w, screen_h);
+    let gop = fps * 2;
+    let src = &job.sources;
+
+    let use_webcam = src.webcam_enabled
+        && src
+            .webcam_name
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    let use_image = src.image_enabled
+        && src
+            .image_path
+            .as_ref()
+            .map(|p| p.is_file())
+            .unwrap_or(false);
+    let has_overlays = use_webcam || use_image;
+    let is_display = src.capture_mode == CaptureMode::Display;
 
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -487,31 +534,48 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         "pipe:1".into(),
     ];
 
-    // Hardware device init
-    match job.encoder {
-        EncoderKind::IntelQsv => {
-            args.extend([
-                "-init_hw_device".into(),
-                "d3d11va=dx11".into(),
-                "-init_hw_device".into(),
-                "qsv=qsv@dx11".into(),
-                "-filter_hw_device".into(),
-                "qsv".into(),
-            ]);
+    // Hardware device init for Display Capture GPU acceleration
+    if is_display {
+        match job.encoder {
+            EncoderKind::IntelQsv => {
+                args.extend([
+                    "-init_hw_device".into(),
+                    "d3d11va=dx11".into(),
+                    "-init_hw_device".into(),
+                    "qsv=qsv@dx11".into(),
+                    "-filter_hw_device".into(),
+                    "qsv".into(),
+                ]);
+            }
+            EncoderKind::NvidiaNvenc | EncoderKind::AmdAmf => {
+                args.extend([
+                    "-init_hw_device".into(),
+                    "d3d11va=dx11".into(),
+                    "-filter_hw_device".into(),
+                    "dx11".into(),
+                ]);
+            }
+            EncoderKind::CpuX264 | EncoderKind::Auto => {}
         }
-        EncoderKind::NvidiaNvenc | EncoderKind::AmdAmf => {
-            args.extend([
-                "-init_hw_device".into(),
-                "d3d11va=dx11".into(),
-                "-filter_hw_device".into(),
-                "dx11".into(),
-            ]);
-        }
-        EncoderKind::CpuX264 | EncoderKind::Auto => {}
     }
 
-    // Input 0: Zero-copy Windows Desktop Duplication GPU capture
-    args.extend(["-f".into(), "lavfi".into(), "-i".into(), dda_spec]);
+    // Input 0: Base capture (Zero-copy ddagrab Display OR gdigrab Window)
+    if is_display {
+        let dda_spec = build_ddagrab_spec(fps, job.draw_mouse, job.aspect_mode, &src.display);
+        args.extend(["-f".into(), "lavfi".into(), "-i".into(), dda_spec]);
+    } else {
+        let title = src.window_title.as_deref().unwrap_or("desktop");
+        args.extend([
+            "-f".into(),
+            "gdigrab".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-draw_mouse".into(),
+            if job.draw_mouse { "1" } else { "0" }.into(),
+            "-i".into(),
+            format!("title={title}"),
+        ]);
+    }
 
     // Input 1: Continuous 48kHz stereo f32le PCM from StreamFry's WASAPI mixer
     args.extend([
@@ -529,15 +593,143 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         "pipe:0".into(),
     ]);
 
-    // Explicit stream mapping
-    args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into()]);
+    let mut next_input_idx: usize = 2;
+    let webcam_idx = if use_webcam {
+        let cam = src.webcam_name.as_deref().unwrap_or_default();
+        args.extend([
+            "-f".into(),
+            "dshow".into(),
+            "-rtbufsize".into(),
+            "64M".into(),
+            "-framerate".into(),
+            "30".into(),
+            "-thread_queue_size".into(),
+            "64".into(),
+            "-i".into(),
+            format!("video={cam}"),
+        ]);
+        let idx = next_input_idx;
+        next_input_idx += 1;
+        Some(idx)
+    } else {
+        None
+    };
 
-    // Video filter & encoder
+    let image_idx = if use_image {
+        let path = src.image_path.as_ref().unwrap();
+        args.extend([
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+        let idx = next_input_idx;
+        Some(idx)
+    } else {
+        None
+    };
+
+    // Build filtergraph:
+    // Fast-path: Pure zero-copy GPU VRAM pipeline when Display Capture + NO overlays
+    if is_display && !has_overlays {
+        args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into()]);
+        match job.encoder {
+            EncoderKind::IntelQsv => {
+                args.extend([
+                    "-vf".into(),
+                    format!("hwmap=derive_device=qsv,scale_qsv=w={out_w}:h={out_h}:format=nv12"),
+                ]);
+            }
+            EncoderKind::NvidiaNvenc | EncoderKind::AmdAmf => {
+                args.extend([
+                    "-vf".into(),
+                    format!("scale_d3d11=width={out_w}:height={out_h}:format=nv12"),
+                ]);
+            }
+            EncoderKind::CpuX264 | EncoderKind::Auto => {
+                args.extend([
+                    "-vf".into(),
+                    format!("hwdownload,format=bgra,scale={out_w}:{out_h},format=yuv420p"),
+                ]);
+            }
+        }
+    } else {
+        // Multi-source composited filter_complex (GPU downscale first when possible!)
+        let mut fc_parts: Vec<String> = Vec::new();
+        let target_pix = if job.encoder == EncoderKind::CpuX264 {
+            "yuv420p"
+        } else {
+            "nv12"
+        };
+
+        if is_display {
+            match job.encoder {
+                EncoderKind::IntelQsv => {
+                    fc_parts.push(format!(
+                        "[0:v]hwmap=derive_device=qsv,scale_qsv=w={out_w}:h={out_h}:format=nv12,hwdownload,format=nv12[base]"
+                    ));
+                }
+                _ => {
+                    fc_parts.push(format!(
+                        "[0:v]hwdownload,format=bgra,scale={out_w}:{out_h},format={target_pix}[base]"
+                    ));
+                }
+            }
+        } else {
+            // Window capture -> aspect-preserving fit inside 16:9 canvas
+            fc_parts.push(format!(
+                "[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black,format={target_pix}[base]"
+            ));
+        }
+
+        let mut cur_label = "base".to_string();
+
+        if let Some(wi) = webcam_idx {
+            let pip_w = (((out_w as f32 * src.webcam_size.width_fraction()) as u32) & !1).max(160);
+            let (ox, oy) = overlay_xy_expr(src.webcam_corner, 20);
+            fc_parts.push(format!("[{wi}:v]scale={pip_w}:-2[cam]"));
+            fc_parts.push(format!(
+                "[{cur_label}][cam]overlay=x={ox}:y={oy}:eof_action=pass[withcam]"
+            ));
+            cur_label = "withcam".to_string();
+        }
+
+        if let Some(ii) = image_idx {
+            if src.image_corner == OverlayCorner::FullFrame {
+                fc_parts.push(format!("[{ii}:v]scale={out_w}:{out_h},format=rgba[img]"));
+                fc_parts.push(format!(
+                    "[{cur_label}][img]overlay=x=0:y=0:shortest=1[withimg]"
+                ));
+            } else {
+                let ov_w =
+                    (((out_w as f32 * src.image_size.width_fraction()) as u32) & !1).max(64);
+                let (ox, oy) = overlay_xy_expr(src.image_corner, 20);
+                fc_parts.push(format!("[{ii}:v]scale={ov_w}:-1,format=rgba[img]"));
+                fc_parts.push(format!(
+                    "[{cur_label}][img]overlay=x={ox}:y={oy}:shortest=1[withimg]"
+                ));
+            }
+            cur_label = "withimg".to_string();
+        }
+
+        fc_parts.push(format!("[{cur_label}]format={target_pix}[vout]"));
+
+        args.extend([
+            "-filter_complex".into(),
+            fc_parts.join(";"),
+            "-map".into(),
+            "[vout]".into(),
+            "-map".into(),
+            "1:a:0".into(),
+        ]);
+    }
+
+    // Video encoder settings
     match job.encoder {
         EncoderKind::IntelQsv => {
             args.extend([
-                "-vf".into(),
-                format!("hwmap=derive_device=qsv,scale_qsv=w={out_w}:h={out_h}:format=nv12"),
                 "-c:v".into(),
                 "h264_qsv".into(),
                 "-preset".into(),
@@ -552,8 +744,6 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         }
         EncoderKind::NvidiaNvenc => {
             args.extend([
-                "-vf".into(),
-                format!("scale_d3d11=width={out_w}:height={out_h}:format=nv12"),
                 "-c:v".into(),
                 "h264_nvenc".into(),
                 "-preset".into(),
@@ -568,8 +758,6 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         }
         EncoderKind::AmdAmf => {
             args.extend([
-                "-vf".into(),
-                format!("scale_d3d11=width={out_w}:height={out_h}:format=nv12"),
                 "-c:v".into(),
                 "h264_amf".into(),
                 "-usage".into(),
@@ -584,8 +772,6 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         }
         EncoderKind::CpuX264 | EncoderKind::Auto => {
             args.extend([
-                "-vf".into(),
-                format!("hwdownload,format=bgra,scale={out_w}:{out_h},format=yuv420p"),
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
@@ -598,7 +784,6 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         }
     }
 
-    // Bitrate / GOP / CFR rate control (broadcast-compliant for YouTube, Twitch, Facebook)
     args.extend([
         "-g".into(),
         gop.to_string(),
@@ -612,7 +797,6 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         "cfr".into(),
     ]);
 
-    // Audio encoder (AAC 128 kbps 48kHz stereo — universally supported)
     args.extend([
         "-c:a".into(),
         "aac".into(),
@@ -625,7 +809,6 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
         "-shortest".into(),
     ]);
 
-    // Output destination
     match &job.target {
         StreamTarget::Live { publish_url, .. } => {
             args.extend([
@@ -636,7 +819,9 @@ fn build_ffmpeg_args(job: &StreamJobConfig) -> Vec<String> {
                 publish_url.clone(),
             ]);
         }
-        StreamTarget::LocalTest { save_mp4: Some(path) } => {
+        StreamTarget::LocalTest {
+            save_mp4: Some(path),
+        } => {
             args.extend([
                 "-movflags".into(),
                 "+faststart".into(),

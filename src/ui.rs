@@ -1,15 +1,19 @@
 use crate::audio::{list_microphones, AudioControls, AudioDevice};
 use crate::config::{
-    build_publish_url, AppConfig, AspectMode, EncoderKind, Platform, QualityPreset,
+    build_publish_url, AppConfig, AspectMode, CaptureMode, EncoderKind, OverlayCorner, OverlaySize,
+    Platform, QualityPreset,
 };
-use crate::hardware::HardwareInfo;
-use crate::streamer::{StreamEngine, StreamJobConfig, StreamState, StreamTarget, StreamTelemetry};
+use crate::hardware::{list_capturable_windows, HardwareInfo, WindowInfo};
+use crate::preview::{PreviewParams, PreviewSurface};
+use crate::streamer::{
+    StreamEngine, StreamJobConfig, StreamSources, StreamState, StreamTarget, StreamTelemetry,
+};
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
@@ -22,6 +26,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES,
     INITCOMMONCONTROLSEX, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TBS_NOTICKS,
@@ -41,10 +48,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
     SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, ICONINFO, MB_ICONERROR, MB_OK, MF_SEPARATOR,
-    MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW,
+    CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, ICONINFO, MB_ICONERROR, MB_OK,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_HSCROLL, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER,
@@ -56,9 +63,10 @@ const TBM_GETPOS: u32 = 0x0400;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const SS_LEFT: u32 = 0x0000;
 
-// Palette (Dark Slate)
+// Palette (Dark Slate Studio)
 const COL_BG: COLORREF = COLORREF(0x001C_1613); // #13161C (BGR)
 const COL_CARD: COLORREF = COLORREF(0x002B_211C); // #1C212B
+const COL_VIEWPORT: COLORREF = COLORREF(0x0014_100D); // #0D1014
 const COL_INPUT: COLORREF = COLORREF(0x0036_2A24); // #242A36
 const COL_BORDER: COLORREF = COLORREF(0x0046_362E); // #2E3646
 const COL_TEXT: COLORREF = COLORREF(0x00F9_F5F1); // #F1F5F9
@@ -70,28 +78,45 @@ const COL_AMBER: COLORREF = COLORREF(0x000B_9EF5); // #F59E0B
 const COL_BTN_SEC: COLORREF = COLORREF(0x003D_312A); // #2A313D
 
 // Control IDs
-const ID_COMBO_PLATFORM: i32 = 101;
-const ID_EDIT_URL: i32 = 102;
-const ID_EDIT_KEY: i32 = 103;
-const ID_BTN_SHOW_KEY: i32 = 104;
-const ID_COMBO_QUALITY: i32 = 105;
-const ID_COMBO_ASPECT: i32 = 106;
-const ID_COMBO_ENCODER: i32 = 107;
-const ID_CHK_GAME_AUDIO: i32 = 108;
-const ID_SLIDER_GAME: i32 = 109;
-const ID_LBL_GAME_PCT: i32 = 110;
-const ID_CHK_MIC_AUDIO: i32 = 111;
-const ID_SLIDER_MIC: i32 = 112;
-const ID_LBL_MIC_PCT: i32 = 113;
-const ID_COMBO_MIC_DEV: i32 = 114;
-const ID_CHK_NOISE_GATE: i32 = 115;
-const ID_CHK_TRAY: i32 = 116;
-const ID_CHK_BEEP: i32 = 117;
-const ID_CHK_CURSOR: i32 = 118;
-const ID_CHK_RECONNECT: i32 = 119;
-const ID_BTN_GO_LIVE: i32 = 120;
-const ID_BTN_TEST: i32 = 121;
-const ID_LBL_STATUS: i32 = 122;
+const ID_BTN_PREVIEW_TOGGLE: i32 = 100;
+// Sources (Left)
+const ID_COMBO_CAP_MODE: i32 = 101;
+const ID_COMBO_CAP_TARGET: i32 = 102;
+const ID_BTN_REFRESH_SRC: i32 = 103;
+const ID_CHK_WEBCAM: i32 = 104;
+const ID_COMBO_WEBCAM: i32 = 105;
+const ID_COMBO_WEBCAM_POS: i32 = 106;
+const ID_COMBO_WEBCAM_SIZE: i32 = 107;
+const ID_CHK_IMAGE: i32 = 108;
+const ID_BTN_BROWSE_PNG: i32 = 109;
+const ID_BTN_CLEAR_PNG: i32 = 110;
+const ID_LBL_PNG_NAME: i32 = 111;
+const ID_COMBO_IMG_POS: i32 = 112;
+const ID_COMBO_IMG_SIZE: i32 = 113;
+// Audio & Stream (Right)
+const ID_CHK_GAME_AUDIO: i32 = 120;
+const ID_SLIDER_GAME: i32 = 121;
+const ID_LBL_GAME_PCT: i32 = 122;
+const ID_CHK_MIC_AUDIO: i32 = 123;
+const ID_SLIDER_MIC: i32 = 124;
+const ID_LBL_MIC_PCT: i32 = 125;
+const ID_COMBO_MIC_DEV: i32 = 126;
+const ID_CHK_NOISE_GATE: i32 = 127;
+const ID_COMBO_PLATFORM: i32 = 128;
+const ID_EDIT_KEY: i32 = 129;
+const ID_BTN_SHOW_KEY: i32 = 130;
+const ID_EDIT_URL: i32 = 131;
+const ID_COMBO_QUALITY: i32 = 132;
+const ID_COMBO_ENCODER: i32 = 133;
+const ID_COMBO_ASPECT: i32 = 134;
+// Bottom bar
+const ID_CHK_TRAY: i32 = 140;
+const ID_CHK_BEEP: i32 = 141;
+const ID_CHK_CURSOR: i32 = 142;
+const ID_CHK_RECONNECT: i32 = 143;
+const ID_BTN_GO_LIVE: i32 = 144;
+const ID_BTN_TEST: i32 = 145;
+const ID_LBL_STATUS: i32 = 146;
 
 // Tray menu IDs
 const ID_TRAY_SHOW: usize = 501;
@@ -102,12 +127,15 @@ const ID_TRAY_QUIT: usize = 504;
 // Custom messages, timers, hotkeys
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const TIMER_TELEMETRY: usize = 1;
+const TIMER_PREVIEW: usize = 2;
+const PREVIEW_INTERVAL_MS: u32 = 90; // ~11 FPS smooth preview, 0% load when paused/in tray
 const HOTKEY_LIVE: i32 = 1;
 const HOTKEY_MIC: i32 = 2;
 const SIZE_MINIMIZED: usize = 1;
 
-// Separate immutable paint/style resources from mutable app state so synchronous
-// Win32 callbacks (WM_CTLCOLOR*, WM_DRAWITEM) can NEVER cause a RefCell borrow conflict.
+const BASE_WIN_W: i32 = 716;
+const BASE_WIN_H: i32 = 736;
+
 thread_local! {
     static UI_STYLE: RefCell<Option<UiStyle>> = const { RefCell::new(None) };
     static APP_STATE: RefCell<Option<AppUi>> = const { RefCell::new(None) };
@@ -116,6 +144,7 @@ thread_local! {
 struct UiStyle {
     brush_bg: HBRUSH,
     brush_card: HBRUSH,
+    brush_viewport: HBRUSH,
     brush_input: HBRUSH,
     brush_border: HBRUSH,
     font_title: HFONT,
@@ -127,8 +156,10 @@ struct UiStyle {
     icon_live: HICON,
     icon_test: HICON,
     lbl_status: HWND,
+    lbl_png_name: HWND,
     btn_live_active: AtomicBool,
     btn_test_active: AtomicBool,
+    preview_active: AtomicBool,
 }
 
 impl Drop for UiStyle {
@@ -136,6 +167,7 @@ impl Drop for UiStyle {
         unsafe {
             let _ = DeleteObject(HGDIOBJ(self.brush_bg.0));
             let _ = DeleteObject(HGDIOBJ(self.brush_card.0));
+            let _ = DeleteObject(HGDIOBJ(self.brush_viewport.0));
             let _ = DeleteObject(HGDIOBJ(self.brush_input.0));
             let _ = DeleteObject(HGDIOBJ(self.brush_border.0));
             let _ = DeleteObject(HGDIOBJ(self.font_title.0));
@@ -151,13 +183,17 @@ impl Drop for UiStyle {
 }
 
 struct Controls {
-    combo_platform: HWND,
-    edit_url: HWND,
-    edit_key: HWND,
-    btn_show_key: HWND,
-    combo_quality: HWND,
-    combo_aspect: HWND,
-    combo_encoder: HWND,
+    btn_preview_toggle: HWND,
+    combo_cap_mode: HWND,
+    combo_cap_target: HWND,
+    chk_webcam: HWND,
+    combo_webcam: HWND,
+    combo_webcam_pos: HWND,
+    combo_webcam_size: HWND,
+    chk_image: HWND,
+    lbl_png_name: HWND,
+    combo_img_pos: HWND,
+    combo_img_size: HWND,
     chk_game: HWND,
     slider_game: HWND,
     lbl_game_pct: HWND,
@@ -166,6 +202,13 @@ struct Controls {
     lbl_mic_pct: HWND,
     combo_mic_dev: HWND,
     chk_noise_gate: HWND,
+    combo_platform: HWND,
+    edit_key: HWND,
+    btn_show_key: HWND,
+    edit_url: HWND,
+    combo_quality: HWND,
+    combo_encoder: HWND,
+    combo_aspect: HWND,
     chk_tray: HWND,
     chk_beep: HWND,
     chk_cursor: HWND,
@@ -175,16 +218,17 @@ struct Controls {
     lbl_status: HWND,
 }
 
-/// Deferred Win32 UI updates applied AFTER `APP_STATE` borrow is released.
 #[derive(Default)]
 struct DeferredUi {
     set_texts: Vec<(HWND, String)>,
     set_checks: Vec<(HWND, bool)>,
     repaint_rects: Vec<RECT>,
     repaint_hwnds: Vec<HWND>,
+    repopulate_targets: Option<(HWND, Vec<String>, usize)>,
     error_popup: Option<String>,
     hide_to_tray: bool,
     restore_from_tray: bool,
+    set_preview_timer: Option<bool>,
     tray_tip: Option<(String, Option<u8>)>,
     destroy_window: bool,
 }
@@ -192,6 +236,15 @@ struct DeferredUi {
 impl DeferredUi {
     fn apply(self, main_hwnd: HWND) {
         unsafe {
+            if let Some((combo, items, sel)) = self.repopulate_targets {
+                let _ = SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+                for item in &items {
+                    combo_add(combo, item);
+                }
+                if !items.is_empty() {
+                    combo_set_sel(combo, sel.min(items.len() - 1));
+                }
+            }
             for (h, checked) in self.set_checks {
                 set_checked(h, checked);
             }
@@ -207,7 +260,15 @@ impl DeferredUi {
             if let Some((tip, new_icon_state)) = self.tray_tip {
                 update_tray_icon(main_hwnd, &tip, new_icon_state);
             }
+            if let Some(enable) = self.set_preview_timer {
+                if enable {
+                    let _ = SetTimer(main_hwnd, TIMER_PREVIEW, PREVIEW_INTERVAL_MS, None);
+                } else {
+                    let _ = KillTimer(main_hwnd, TIMER_PREVIEW);
+                }
+            }
             if self.hide_to_tray {
+                let _ = KillTimer(main_hwnd, TIMER_PREVIEW);
                 let _ = ShowWindow(main_hwnd, SW_HIDE);
                 let _ = SetTimer(main_hwnd, TIMER_TELEMETRY, 1500, None);
             }
@@ -238,9 +299,11 @@ struct AppUi {
     ctrls: Controls,
     config: AppConfig,
     hardware: HardwareInfo,
+    windows: Vec<WindowInfo>,
     mics: Vec<AudioDevice>,
     audio_controls: Arc<AudioControls>,
     engine: StreamEngine,
+    preview: Option<PreviewSurface>,
     telemetry: StreamTelemetry,
     key_visible: bool,
     in_tray: bool,
@@ -259,29 +322,53 @@ impl AppUi {
 
     fn header_rect(&self) -> RECT {
         RECT {
-            left: self.s(16),
-            top: self.s(14),
-            right: self.s(524),
-            bottom: self.s(98),
+            left: self.s(14),
+            top: self.s(10),
+            right: self.s(686),
+            bottom: self.s(84),
+        }
+    }
+
+    fn viewport_rect(&self) -> RECT {
+        RECT {
+            left: self.s(24),
+            top: self.s(124),
+            right: self.s(676),
+            bottom: self.s(332),
+        }
+    }
+
+    fn preview_canvas_rect(&self) -> RECT {
+        // Exact 16:9 centered inside the viewport (368 x 207)
+        RECT {
+            left: self.s(166),
+            top: self.s(125),
+            right: self.s(534),
+            bottom: self.s(332),
         }
     }
 
     fn game_meter_rect(&self) -> RECT {
         RECT {
-            left: self.s(398),
-            top: self.s(412),
-            right: self.s(510),
-            bottom: self.s(424),
+            left: self.s(606),
+            top: self.s(382),
+            right: self.s(676),
+            bottom: self.s(394),
         }
     }
 
     fn mic_meter_rect(&self) -> RECT {
         RECT {
-            left: self.s(398),
-            top: self.s(448),
-            right: self.s(510),
-            bottom: self.s(460),
+            left: self.s(606),
+            top: self.s(410),
+            right: self.s(676),
+            bottom: self.s(422),
         }
+    }
+
+    fn selected_window_info(&self) -> Option<&WindowInfo> {
+        let idx = combo_get_sel(self.ctrls.combo_cap_target);
+        self.windows.get(idx)
     }
 
     fn sync_config_from_ui(&mut self) {
@@ -291,14 +378,34 @@ impl AppUi {
         self.config.set_ingest_url(p, url);
         self.config.set_stream_key(p, &key);
 
-        let q_idx = combo_get_sel(self.ctrls.combo_quality);
-        self.config.quality = QualityPreset::from_index(q_idx);
+        self.config.capture_mode = CaptureMode::from_index(combo_get_sel(self.ctrls.combo_cap_mode));
+        let target_idx = combo_get_sel(self.ctrls.combo_cap_target);
+        match self.config.capture_mode {
+            CaptureMode::Display => {
+                self.config.display_index = target_idx as u32;
+            }
+            CaptureMode::Window => {
+                self.config.window_title = self.windows.get(target_idx).map(|w| w.title.clone());
+            }
+        }
 
-        let a_idx = combo_get_sel(self.ctrls.combo_aspect);
-        self.config.aspect_mode = AspectMode::from_index(a_idx);
+        self.config.webcam_enabled = is_checked(self.ctrls.chk_webcam);
+        let cam_idx = combo_get_sel(self.ctrls.combo_webcam);
+        self.config.webcam_name = self.hardware.webcams.get(cam_idx).cloned();
+        self.config.webcam_corner =
+            OverlayCorner::from_pip_index(combo_get_sel(self.ctrls.combo_webcam_pos));
+        self.config.webcam_size =
+            OverlaySize::from_index(combo_get_sel(self.ctrls.combo_webcam_size));
 
-        let e_idx = combo_get_sel(self.ctrls.combo_encoder);
-        self.config.encoder = EncoderKind::from_index(e_idx);
+        self.config.image_overlay_enabled = is_checked(self.ctrls.chk_image);
+        self.config.image_overlay_corner =
+            OverlayCorner::from_image_index(combo_get_sel(self.ctrls.combo_img_pos));
+        self.config.image_overlay_size =
+            OverlaySize::from_index(combo_get_sel(self.ctrls.combo_img_size));
+
+        self.config.quality = QualityPreset::from_index(combo_get_sel(self.ctrls.combo_quality));
+        self.config.aspect_mode = AspectMode::from_index(combo_get_sel(self.ctrls.combo_aspect));
+        self.config.encoder = EncoderKind::from_index(combo_get_sel(self.ctrls.combo_encoder));
 
         let m_idx = combo_get_sel(self.ctrls.combo_mic_dev);
         self.config.mic_device_id = if m_idx == 0 {
@@ -318,6 +425,23 @@ impl AppUi {
         self.config.auto_reconnect = is_checked(self.ctrls.chk_reconnect);
 
         self.push_audio_atomics();
+    }
+
+    fn build_stream_sources(&self) -> StreamSources {
+        let display = self.hardware.display_by_index(self.config.display_index);
+        StreamSources {
+            capture_mode: self.config.capture_mode,
+            display,
+            window_title: self.config.window_title.clone(),
+            webcam_enabled: self.config.webcam_enabled,
+            webcam_name: self.config.webcam_name.clone(),
+            webcam_corner: self.config.webcam_corner,
+            webcam_size: self.config.webcam_size,
+            image_enabled: self.config.image_overlay_enabled,
+            image_path: self.config.image_overlay_path.as_ref().map(PathBuf::from),
+            image_corner: self.config.image_overlay_corner,
+            image_size: self.config.image_overlay_size,
+        }
     }
 
     fn push_audio_atomics(&self) {
@@ -346,6 +470,68 @@ impl AppUi {
         ui.set_texts.push((self.ctrls.edit_key, key));
     }
 
+    fn prepare_target_dropdown(&mut self, main_hwnd: HWND, ui: &mut DeferredUi) {
+        match self.config.capture_mode {
+            CaptureMode::Display => {
+                let items: Vec<String> = self
+                    .hardware
+                    .displays
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect();
+                let sel = (self.config.display_index as usize).min(items.len().saturating_sub(1));
+                ui.repopulate_targets = Some((self.ctrls.combo_cap_target, items, sel));
+            }
+            CaptureMode::Window => {
+                self.windows = list_capturable_windows(main_hwnd);
+                let items: Vec<String> = if self.windows.is_empty() {
+                    vec!["(No capturable windows found — click Refresh)".into()]
+                } else {
+                    self.windows.iter().map(|w| w.title.clone()).collect()
+                };
+                let sel = self
+                    .config
+                    .window_title
+                    .as_deref()
+                    .and_then(|saved| self.windows.iter().position(|w| w.title == saved))
+                    .unwrap_or(0);
+                if let Some(w) = self.windows.get(sel) {
+                    self.config.window_title = Some(w.title.clone());
+                }
+                ui.repopulate_targets = Some((self.ctrls.combo_cap_target, items, sel));
+            }
+        }
+    }
+
+    fn update_preview_frame(&mut self, label_font: HFONT) {
+        if !self.config.preview_enabled || self.in_tray {
+            return;
+        }
+        let disp = self.hardware.display_by_index(self.config.display_index);
+        let win_hwnd = if self.config.capture_mode == CaptureMode::Window {
+            self.selected_window_info().map(|w| w.hwnd)
+        } else {
+            None
+        };
+        let params = PreviewParams {
+            capture_mode: self.config.capture_mode,
+            display: &disp,
+            window_hwnd: win_hwnd,
+            aspect_mode: self.config.aspect_mode,
+            webcam_enabled: self.config.webcam_enabled,
+            webcam_name: self.config.webcam_name.as_deref(),
+            webcam_corner: self.config.webcam_corner,
+            webcam_size: self.config.webcam_size,
+            image_enabled: self.config.image_overlay_enabled,
+            image_path: self.config.image_overlay_path.as_deref(),
+            image_corner: self.config.image_overlay_corner,
+            image_size: self.config.image_overlay_size,
+        };
+        if let Some(ref mut surf) = self.preview {
+            surf.update_frame(&params, label_font);
+        }
+    }
+
     fn toggle_live_stream(&mut self, from_hotkey: bool, ui: &mut DeferredUi) {
         if self.engine.is_active() {
             self.engine.stop();
@@ -361,8 +547,7 @@ impl AppUi {
 
         let Some(ffmpeg_path) = self.hardware.ffmpeg_path.clone() else {
             let msg = "FFmpeg was not found in PATH or beside streamfry.exe.\nInstall via: winget install Gyan.FFmpeg";
-            ui.set_texts
-                .push((self.ctrls.lbl_status, msg.to_string()));
+            ui.set_texts.push((self.ctrls.lbl_status, msg.to_string()));
             self.last_status_label = msg.to_string();
             ui.error_popup = Some(msg.to_string());
             return;
@@ -394,6 +579,7 @@ impl AppUi {
             draw_mouse: self.config.draw_mouse,
             auto_reconnect: self.config.auto_reconnect,
             mic_device_id: self.config.mic_device_id.clone(),
+            sources: self.build_stream_sources(),
             target: StreamTarget::Live {
                 publish_url,
                 secret_key: key,
@@ -440,6 +626,7 @@ impl AppUi {
             draw_mouse: self.config.draw_mouse,
             auto_reconnect: false,
             mic_device_id: self.config.mic_device_id.clone(),
+            sources: self.build_stream_sources(),
             target: StreamTarget::LocalTest {
                 save_mp4: Some(out_mp4),
             },
@@ -469,8 +656,7 @@ impl AppUi {
         };
         if self.last_status_label != msg {
             self.last_status_label = msg.to_string();
-            ui.set_texts
-                .push((self.ctrls.lbl_status, msg.to_string()));
+            ui.set_texts.push((self.ctrls.lbl_status, msg.to_string()));
         }
     }
 
@@ -481,11 +667,14 @@ impl AppUi {
         let is_testing = matches!(self.telemetry.state, StreamState::Testing);
         let live_btn_red = active && !is_testing;
 
-        // Publish button style atomics so WM_DRAWITEM never touches APP_STATE
         UI_STYLE.with(|s| {
-            if let Some(st) = s.borrow().as_ref() {
-                st.btn_live_active.store(live_btn_red, Ordering::Relaxed);
-                st.btn_test_active.store(is_testing, Ordering::Relaxed);
+            if let Ok(b) = s.try_borrow() {
+                if let Some(st) = b.as_ref() {
+                    st.btn_live_active.store(live_btn_red, Ordering::Relaxed);
+                    st.btn_test_active.store(is_testing, Ordering::Relaxed);
+                    st.preview_active
+                        .store(self.config.preview_enabled, Ordering::Relaxed);
+                }
             }
         });
 
@@ -586,23 +775,21 @@ pub fn run_app() {
         };
         RegisterClassW(&wc);
 
-        let base_w = 556;
-        let base_h = 678;
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
-        let x = ((scr_w - base_w) / 2).max(40);
-        let y = ((scr_h - base_h) / 2).max(30);
+        let x = ((scr_w - BASE_WIN_W) / 2).max(20);
+        let y = ((scr_h - BASE_WIN_H) / 2).max(16);
 
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE;
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("StreamFry — Zero-Bloat Gameplay Streamer"),
+            w!("StreamFry — Zero-Bloat Gameplay Studio"),
             style,
             x,
             y,
-            base_w,
-            base_h,
+            BASE_WIN_W,
+            BASE_WIN_H,
             None,
             None,
             hinstance,
@@ -610,7 +797,6 @@ pub fn run_app() {
         )
         .expect("CreateWindowExW failed");
 
-        // Enable Windows 11 dark title bar
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -619,12 +805,11 @@ pub fn run_app() {
             size_of::<BOOL>() as u32,
         );
 
-        // Resize to exact DPI-scaled client size
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let scaled_w = (556 * dpi as i32 + 48) / 96;
-        let scaled_h = (678 * dpi as i32 + 48) / 96;
-        let cx = ((scr_w - scaled_w) / 2).max(20);
-        let cy = ((scr_h - scaled_h) / 2).max(20);
+        let scaled_w = (BASE_WIN_W * dpi as i32 + 48) / 96;
+        let scaled_h = (BASE_WIN_H * dpi as i32 + 48) / 96;
+        let cx = ((scr_w - scaled_w) / 2).max(12);
+        let cy = ((scr_h - scaled_h) / 2).max(12);
         let _ = SetWindowPos(hwnd, None, cx, cy, scaled_w, scaled_h, SWP_NOZORDER);
         let _ = InvalidateRect(hwnd, None, true);
 
@@ -663,6 +848,11 @@ unsafe extern "system" fn wnd_proc(
                         if ctrl == st.lbl_status {
                             SetTextColor(hdc, COL_MUTED);
                             return st.brush_bg;
+                        }
+                        if ctrl == st.lbl_png_name {
+                            SetTextColor(hdc, COL_MUTED);
+                            SetBkColor(hdc, COL_CARD);
+                            return st.brush_card;
                         }
                         SetTextColor(hdc, COL_TEXT);
                         SetBkColor(hdc, COL_CARD);
@@ -748,6 +938,27 @@ unsafe extern "system" fn wnd_proc(
                     }
                 });
                 ui.apply(hwnd);
+            } else if wparam.0 == TIMER_PREVIEW {
+                let label_font = UI_STYLE.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|s| s.font_small))
+                        .unwrap_or_default()
+                });
+                let mut repaint_rc: Option<RECT> = None;
+                APP_STATE.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            if app.config.preview_enabled && !app.in_tray {
+                                app.update_preview_frame(label_font);
+                                repaint_rc = Some(app.preview_canvas_rect());
+                            }
+                        }
+                    }
+                });
+                if let Some(rc) = repaint_rc {
+                    let _ = InvalidateRect(hwnd, Some(&rc), false);
+                }
             }
             LRESULT(0)
         }
@@ -777,6 +988,7 @@ unsafe extern "system" fn wnd_proc(
                         if let Some(app) = borrow.as_mut() {
                             app.in_tray = false;
                             ui.restore_from_tray = true;
+                            ui.set_preview_timer = Some(app.config.preview_enabled);
                             app.collect_telemetry_updates(&mut ui);
                         }
                     }
@@ -810,6 +1022,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_TELEMETRY);
+            let _ = KillTimer(hwnd, TIMER_PREVIEW);
             let _ = UnregisterHotKey(hwnd, HOTKEY_LIVE);
             let _ = UnregisterHotKey(hwnd, HOTKEY_MIC);
 
@@ -843,8 +1056,13 @@ unsafe fn init_ui(hwnd: HWND) {
     let s = |px: i32| (px * dpi as i32 + 48) / 96;
 
     let hardware = HardwareInfo::detect();
-    let config = AppConfig::load();
+    let mut config = AppConfig::load();
     let mics = list_microphones();
+    let windows = list_capturable_windows(hwnd);
+
+    if config.webcam_name.is_none() {
+        config.webcam_name = hardware.webcams.first().cloned();
+    }
 
     let audio_controls = Arc::new(AudioControls::new(
         config.game_audio_enabled,
@@ -854,147 +1072,239 @@ unsafe fn init_ui(hwnd: HWND) {
         config.mic_noise_gate,
     ));
 
-    let f_title = make_font(s(19), FW_BOLD.0 as i32);
-    let f_section = make_font(s(13), FW_SEMIBOLD.0 as i32);
-    let f_body = make_font(s(14), FW_NORMAL.0 as i32);
+    let f_title = make_font(s(18), FW_BOLD.0 as i32);
+    let f_section = make_font(s(12), FW_SEMIBOLD.0 as i32);
+    let f_body = make_font(s(13), FW_NORMAL.0 as i32);
     let f_small = make_font(s(12), FW_NORMAL.0 as i32);
     let f_btn = make_font(s(14), FW_BOLD.0 as i32);
     let icon_ready = create_dot_icon(0x10, 0xB9, 0x81);
     let icon_live = create_dot_icon(0xEF, 0x44, 0x44);
     let icon_test = create_dot_icon(0xF5, 0x9E, 0x0B);
 
-    // --- Section 1: Destination ---
-    let _ = make_label(hwnd, "Platform", s(30), s(142), s(90), s(22), f_body, 0);
-    let combo_platform = make_combo(hwnd, s(124), s(138), s(386), s(180), ID_COMBO_PLATFORM, f_body);
-    for p in Platform::ALL {
-        combo_add(combo_platform, p.label());
-    }
-    combo_set_sel(combo_platform, config.platform.to_index());
-
-    let _ = make_label(hwnd, "Ingest URL", s(30), s(176), s(90), s(22), f_body, 0);
-    let edit_url = make_edit(
+    // --- Preview toggle button inside Preview card header ---
+    let btn_preview_toggle = make_owner_btn(
         hwnd,
-        &config.ingest_url(config.platform),
-        s(124),
-        s(172),
-        s(386),
-        s(24),
-        ID_EDIT_URL,
-        f_body,
-        false,
-    );
-
-    let _ = make_label(hwnd, "Stream Key", s(30), s(210), s(90), s(22), f_body, 0);
-    let edit_key = make_edit(
-        hwnd,
-        &config.get_stream_key(config.platform),
-        s(124),
-        s(206),
-        s(324),
-        s(24),
-        ID_EDIT_KEY,
-        f_body,
-        true,
-    );
-    let btn_show_key = make_owner_btn(
-        hwnd,
-        "Show",
-        s(454),
-        s(205),
-        s(56),
-        s(26),
-        ID_BTN_SHOW_KEY,
+        if config.preview_enabled {
+            "Pause Preview"
+        } else {
+            "Enable Preview"
+        },
+        s(562),
+        s(96),
+        s(114),
+        s(22),
+        ID_BTN_PREVIEW_TOGGLE,
         f_small,
     );
 
-    // --- Section 2: Zero-Copy Video ---
-    let _ = make_label(hwnd, "Quality", s(30), s(286), s(90), s(22), f_body, 0);
-    let combo_quality = make_combo(hwnd, s(124), s(282), s(386), s(180), ID_COMBO_QUALITY, f_body);
-    for q in QualityPreset::ALL {
-        combo_add(combo_quality, q.label());
+    // --- LEFT DOCK: SOURCES (x: 14..344, y: 348..604) ---
+    let combo_cap_mode = make_combo(hwnd, s(26), s(376), s(306), s(140), ID_COMBO_CAP_MODE, f_small);
+    for m in CaptureMode::ALL {
+        combo_add(combo_cap_mode, m.label());
     }
-    combo_set_sel(combo_quality, config.quality.to_index());
+    combo_set_sel(combo_cap_mode, config.capture_mode.to_index());
 
-    let _ = make_label(hwnd, "Aspect", s(30), s(318), s(90), s(22), f_body, 0);
-    let combo_aspect = make_combo(hwnd, s(124), s(314), s(182), s(140), ID_COMBO_ASPECT, f_body);
-    for a in AspectMode::ALL {
-        combo_add(combo_aspect, a.label());
+    let combo_cap_target = make_combo(hwnd, s(26), s(404), s(238), s(180), ID_COMBO_CAP_TARGET, f_small);
+    match config.capture_mode {
+        CaptureMode::Display => {
+            for d in &hardware.displays {
+                combo_add(combo_cap_target, &d.name);
+            }
+            combo_set_sel(
+                combo_cap_target,
+                (config.display_index as usize).min(hardware.displays.len().saturating_sub(1)),
+            );
+        }
+        CaptureMode::Window => {
+            if windows.is_empty() {
+                combo_add(combo_cap_target, "(No capturable windows)");
+                combo_set_sel(combo_cap_target, 0);
+            } else {
+                for w in &windows {
+                    combo_add(combo_cap_target, &w.title);
+                }
+                let sel = config
+                    .window_title
+                    .as_deref()
+                    .and_then(|t| windows.iter().position(|w| w.title == t))
+                    .unwrap_or(0);
+                combo_set_sel(combo_cap_target, sel);
+            }
+        }
     }
-    combo_set_sel(combo_aspect, config.aspect_mode.to_index());
+    let _btn_refresh = make_owner_btn(
+        hwnd,
+        "Refresh",
+        s(270),
+        s(403),
+        s(62),
+        s(24),
+        ID_BTN_REFRESH_SRC,
+        f_small,
+    );
 
-    let _ = make_label(hwnd, "Encoder", s(314), s(318), s(56), s(22), f_body, 0);
-    let combo_encoder = make_combo(hwnd, s(372), s(314), s(138), s(180), ID_COMBO_ENCODER, f_body);
-    for e in EncoderKind::ALL {
-        combo_add(combo_encoder, e.label());
+    // Webcam PiP controls
+    let chk_webcam = make_checkbox(
+        hwnd,
+        "Webcam PiP",
+        s(26),
+        s(438),
+        s(102),
+        s(22),
+        ID_CHK_WEBCAM,
+        f_small,
+        config.webcam_enabled,
+    );
+    let combo_webcam = make_combo(hwnd, s(132), s(436), s(200), s(160), ID_COMBO_WEBCAM, f_small);
+    if hardware.webcams.is_empty() {
+        combo_add(combo_webcam, "(No webcam detected)");
+        combo_set_sel(combo_webcam, 0);
+    } else {
+        for cam in &hardware.webcams {
+            combo_add(combo_webcam, cam);
+        }
+        let sel = config
+            .webcam_name
+            .as_deref()
+            .and_then(|n| hardware.webcams.iter().position(|c| c == n))
+            .unwrap_or(0);
+        combo_set_sel(combo_webcam, sel);
     }
-    combo_set_sel(combo_encoder, config.encoder.to_index());
 
-    // --- Section 3: Native WASAPI Audio ---
+    let combo_webcam_pos = make_combo(hwnd, s(26), s(464), s(156), s(140), ID_COMBO_WEBCAM_POS, f_small);
+    for c in OverlayCorner::PIP_CORNERS {
+        combo_add(combo_webcam_pos, c.label());
+    }
+    combo_set_sel(combo_webcam_pos, config.webcam_corner.to_pip_index());
+
+    let combo_webcam_size = make_combo(hwnd, s(190), s(464), s(142), s(140), ID_COMBO_WEBCAM_SIZE, f_small);
+    for sz in OverlaySize::ALL {
+        combo_add(combo_webcam_size, &format!("Size: {}", sz.label()));
+    }
+    combo_set_sel(combo_webcam_size, config.webcam_size.to_index());
+
+    // PNG Image / Logo / Border Overlay controls
+    let chk_image = make_checkbox(
+        hwnd,
+        "PNG Overlay",
+        s(26),
+        s(502),
+        s(104),
+        s(22),
+        ID_CHK_IMAGE,
+        f_small,
+        config.image_overlay_enabled,
+    );
+    let _btn_browse = make_owner_btn(
+        hwnd,
+        "Browse PNG",
+        s(136),
+        s(500),
+        s(118),
+        s(24),
+        ID_BTN_BROWSE_PNG,
+        f_small,
+    );
+    let _btn_clear = make_owner_btn(
+        hwnd,
+        "Clear",
+        s(260),
+        s(500),
+        s(72),
+        s(24),
+        ID_BTN_CLEAR_PNG,
+        f_small,
+    );
+
+    let png_display = format_png_label(config.image_overlay_path.as_deref());
+    let lbl_png_name = make_label(
+        hwnd,
+        &png_display,
+        s(28),
+        s(529),
+        s(304),
+        s(18),
+        f_small,
+        ID_LBL_PNG_NAME,
+    );
+
+    let combo_img_pos = make_combo(hwnd, s(26), s(552), s(156), s(160), ID_COMBO_IMG_POS, f_small);
+    for c in OverlayCorner::IMAGE_MODES {
+        combo_add(combo_img_pos, c.label());
+    }
+    combo_set_sel(combo_img_pos, config.image_overlay_corner.to_image_index());
+
+    let combo_img_size = make_combo(hwnd, s(190), s(552), s(142), s(140), ID_COMBO_IMG_SIZE, f_small);
+    for sz in OverlaySize::ALL {
+        combo_add(combo_img_size, &format!("Size: {}", sz.label()));
+    }
+    combo_set_sel(combo_img_size, config.image_overlay_size.to_index());
+
+    // --- RIGHT DOCK: AUDIO MIXER & STREAM (x: 356..686, y: 348..604) ---
     let chk_game = make_checkbox(
         hwnd,
-        "Game Audio",
-        s(30),
-        s(408),
-        s(110),
+        "Game",
+        s(366),
+        s(378),
+        s(66),
         s(22),
         ID_CHK_GAME_AUDIO,
-        f_body,
+        f_small,
         config.game_audio_enabled,
     );
     let slider_game = make_trackbar(
         hwnd,
-        s(146),
-        s(406),
-        s(200),
-        s(26),
+        s(434),
+        s(376),
+        s(128),
+        s(24),
         ID_SLIDER_GAME,
         config.game_volume_pct,
     );
     let lbl_game_pct = make_label(
         hwnd,
         &format!("{}%", config.game_volume_pct),
-        s(350),
-        s(409),
-        s(42),
-        s(20),
+        s(564),
+        s(379),
+        s(38),
+        s(18),
         f_small,
         ID_LBL_GAME_PCT,
     );
 
     let chk_mic = make_checkbox(
         hwnd,
-        "Microphone",
-        s(30),
-        s(444),
-        s(110),
+        "Mic",
+        s(366),
+        s(406),
+        s(66),
         s(22),
         ID_CHK_MIC_AUDIO,
-        f_body,
+        f_small,
         config.mic_enabled,
     );
     let slider_mic = make_trackbar(
         hwnd,
-        s(146),
-        s(442),
-        s(200),
-        s(26),
+        s(434),
+        s(404),
+        s(128),
+        s(24),
         ID_SLIDER_MIC,
         config.mic_volume_pct,
     );
     let lbl_mic_pct = make_label(
         hwnd,
         &format!("{}%", config.mic_volume_pct),
-        s(350),
-        s(445),
-        s(42),
-        s(20),
+        s(564),
+        s(407),
+        s(38),
+        s(18),
         f_small,
         ID_LBL_MIC_PCT,
     );
 
-    let _ = make_label(hwnd, "Mic Device", s(30), s(480), s(86), s(22), f_small, 0);
-    let combo_mic_dev = make_combo(hwnd, s(124), s(476), s(270), s(180), ID_COMBO_MIC_DEV, f_small);
-    combo_add(combo_mic_dev, "Default System Microphone");
+    let combo_mic_dev = make_combo(hwnd, s(366), s(432), s(216), s(180), ID_COMBO_MIC_DEV, f_small);
+    combo_add(combo_mic_dev, "Default Microphone");
     let mut selected_mic = 0usize;
     for (idx, m) in mics.iter().enumerate() {
         combo_add(combo_mic_dev, &m.name);
@@ -1007,23 +1317,84 @@ unsafe fn init_ui(hwnd: HWND) {
     let chk_noise_gate = make_checkbox(
         hwnd,
         "Noise Gate",
-        s(404),
-        s(479),
-        s(106),
+        s(590),
+        s(434),
+        s(88),
         s(22),
         ID_CHK_NOISE_GATE,
         f_small,
         config.mic_noise_gate,
     );
 
-    // --- Section 4: Options row ---
+    // Stream Destination & Quality
+    let combo_platform = make_combo(hwnd, s(366), s(464), s(310), s(160), ID_COMBO_PLATFORM, f_small);
+    for p in Platform::ALL {
+        combo_add(combo_platform, p.label());
+    }
+    combo_set_sel(combo_platform, config.platform.to_index());
+
+    let _ = make_label(hwnd, "Key", s(366), s(495), s(32), s(18), f_small, 0);
+    let edit_key = make_edit(
+        hwnd,
+        &config.get_stream_key(config.platform),
+        s(400),
+        s(492),
+        s(216),
+        s(22),
+        ID_EDIT_KEY,
+        f_small,
+        true,
+    );
+    let btn_show_key = make_owner_btn(
+        hwnd,
+        "Show",
+        s(622),
+        s(491),
+        s(54),
+        s(24),
+        ID_BTN_SHOW_KEY,
+        f_small,
+    );
+
+    let _ = make_label(hwnd, "URL", s(366), s(523), s(32), s(18), f_small, 0);
+    let edit_url = make_edit(
+        hwnd,
+        &config.ingest_url(config.platform),
+        s(400),
+        s(520),
+        s(276),
+        s(22),
+        ID_EDIT_URL,
+        f_small,
+        false,
+    );
+
+    let combo_quality = make_combo(hwnd, s(366), s(548), s(182), s(160), ID_COMBO_QUALITY, f_small);
+    for q in QualityPreset::ALL {
+        combo_add(combo_quality, q.label());
+    }
+    combo_set_sel(combo_quality, config.quality.to_index());
+
+    let combo_encoder = make_combo(hwnd, s(554), s(548), s(122), s(160), ID_COMBO_ENCODER, f_small);
+    for e in EncoderKind::ALL {
+        combo_add(combo_encoder, e.label());
+    }
+    combo_set_sel(combo_encoder, config.encoder.to_index());
+
+    let combo_aspect = make_combo(hwnd, s(366), s(574), s(310), s(120), ID_COMBO_ASPECT, f_small);
+    for a in AspectMode::ALL {
+        combo_add(combo_aspect, a.label());
+    }
+    combo_set_sel(combo_aspect, config.aspect_mode.to_index());
+
+    // --- BOTTOM BAR: OPTIONS & ACTIONS ---
     let chk_tray = make_checkbox(
         hwnd,
-        "Minimize to Tray",
-        s(26),
-        s(524),
-        s(132),
-        s(22),
+        "Minimize to Tray (Pauses Preview)",
+        s(18),
+        s(608),
+        s(228),
+        s(20),
         ID_CHK_TRAY,
         f_small,
         config.minimize_to_tray,
@@ -1031,10 +1402,10 @@ unsafe fn init_ui(hwnd: HWND) {
     let chk_beep = make_checkbox(
         hwnd,
         "Hotkey Beep",
-        s(164),
-        s(524),
-        s(108),
-        s(22),
+        s(258),
+        s(608),
+        s(110),
+        s(20),
         ID_CHK_BEEP,
         f_small,
         config.beep_on_hotkey,
@@ -1042,10 +1413,10 @@ unsafe fn init_ui(hwnd: HWND) {
     let chk_cursor = make_checkbox(
         hwnd,
         "Show Cursor",
-        s(278),
-        s(524),
-        s(108),
-        s(22),
+        s(380),
+        s(608),
+        s(110),
+        s(20),
         ID_CHK_CURSOR,
         f_small,
         config.draw_mouse,
@@ -1053,58 +1424,56 @@ unsafe fn init_ui(hwnd: HWND) {
     let chk_reconnect = make_checkbox(
         hwnd,
         "Auto-Reconnect",
-        s(392),
-        s(524),
-        s(124),
-        s(22),
+        s(504),
+        s(608),
+        s(132),
+        s(20),
         ID_CHK_RECONNECT,
         f_small,
         config.auto_reconnect,
     );
 
-    // --- Action Buttons ---
     let btn_go_live = make_owner_btn(
         hwnd,
         "GO LIVE (F9)",
-        s(16),
-        s(564),
-        s(298),
-        s(42),
+        s(14),
+        s(632),
+        s(436),
+        s(38),
         ID_BTN_GO_LIVE,
         f_btn,
     );
     let btn_test = make_owner_btn(
         hwnd,
         "Local Test Clip (No Upload)",
-        s(326),
-        s(564),
-        s(198),
-        s(42),
+        s(462),
+        s(632),
+        s(224),
+        s(38),
         ID_BTN_TEST,
         f_small,
     );
 
-    // --- Bottom Status Line ---
     let initial_status = if hardware.ffmpeg_path.is_some() {
-        "Ready  |  Hotkeys: F9 = Start/Stop Live,  F10 = Mute/Unmute Mic".to_string()
+        "Ready  |  Hotkeys: F9 = Start/Stop Live,  F10 = Mute Mic  |  Minimize to tray for 0% preview overhead".to_string()
     } else {
         "FFmpeg missing — run: winget install Gyan.FFmpeg".to_string()
     };
     let lbl_status = make_label(
         hwnd,
         &initial_status,
+        s(16),
+        s(675),
+        s(670),
         s(18),
-        s(614),
-        s(506),
-        s(20),
         f_small,
         ID_LBL_STATUS,
     );
 
-    // Store read-only GDI/style resources first
     let style_res = UiStyle {
         brush_bg: CreateSolidBrush(COL_BG),
         brush_card: CreateSolidBrush(COL_CARD),
+        brush_viewport: CreateSolidBrush(COL_VIEWPORT),
         brush_input: CreateSolidBrush(COL_INPUT),
         brush_border: CreateSolidBrush(COL_BORDER),
         font_title: f_title,
@@ -1116,18 +1485,18 @@ unsafe fn init_ui(hwnd: HWND) {
         icon_live,
         icon_test,
         lbl_status,
+        lbl_png_name,
         btn_live_active: AtomicBool::new(false),
         btn_test_active: AtomicBool::new(false),
+        preview_active: AtomicBool::new(config.preview_enabled),
     };
     UI_STYLE.with(|cell| {
         *cell.borrow_mut() = Some(style_res);
     });
 
-    // Register global hotkeys (F9 = Live toggle, F10 = Mic mute toggle)
     let _ = RegisterHotKey(hwnd, HOTKEY_LIVE, HOT_KEY_MODIFIERS(0), VK_F9.0 as u32);
     let _ = RegisterHotKey(hwnd, HOTKEY_MIC, HOT_KEY_MODIFIERS(0), VK_F10.0 as u32);
 
-    // Add system tray icon
     let mut nid = NOTIFYICONDATAW::default();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -1139,17 +1508,25 @@ unsafe fn init_ui(hwnd: HWND) {
     let tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
 
     let _ = SetTimer(hwnd, TIMER_TELEMETRY, 250, None);
+    if config.preview_enabled {
+        let _ = SetTimer(hwnd, TIMER_PREVIEW, PREVIEW_INTERVAL_MS, None);
+    }
 
-    let ui = AppUi {
+    let preview = PreviewSurface::new();
+    let mut ui = AppUi {
         dpi,
         ctrls: Controls {
-            combo_platform,
-            edit_url,
-            edit_key,
-            btn_show_key,
-            combo_quality,
-            combo_aspect,
-            combo_encoder,
+            btn_preview_toggle,
+            combo_cap_mode,
+            combo_cap_target,
+            chk_webcam,
+            combo_webcam,
+            combo_webcam_pos,
+            combo_webcam_size,
+            chk_image,
+            lbl_png_name,
+            combo_img_pos,
+            combo_img_size,
             chk_game,
             slider_game,
             lbl_game_pct,
@@ -1158,6 +1535,13 @@ unsafe fn init_ui(hwnd: HWND) {
             lbl_mic_pct,
             combo_mic_dev,
             chk_noise_gate,
+            combo_platform,
+            edit_key,
+            btn_show_key,
+            edit_url,
+            combo_quality,
+            combo_encoder,
+            combo_aspect,
             chk_tray,
             chk_beep,
             chk_cursor,
@@ -1168,9 +1552,11 @@ unsafe fn init_ui(hwnd: HWND) {
         },
         config,
         hardware,
+        windows,
         mics,
         audio_controls,
         engine: StreamEngine::new(),
+        preview,
         telemetry: StreamTelemetry::default(),
         key_visible: false,
         in_tray: false,
@@ -1182,6 +1568,10 @@ unsafe fn init_ui(hwnd: HWND) {
         quitting: false,
     };
 
+    if ui.config.preview_enabled {
+        ui.update_preview_frame(f_small);
+    }
+
     APP_STATE.with(|cell| {
         *cell.borrow_mut() = Some(ui);
     });
@@ -1190,6 +1580,7 @@ unsafe fn init_ui(hwnd: HWND) {
 unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
     let mut ui = DeferredUi::default();
     let mut toggle_mask: Option<(HWND, usize)> = None;
+    let mut browse_png = false;
 
     match id as usize {
         ID_TRAY_SHOW => {
@@ -1198,6 +1589,7 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
                     if let Some(app) = b.as_mut() {
                         app.in_tray = false;
                         ui.restore_from_tray = true;
+                        ui.set_preview_timer = Some(app.config.preview_enabled);
                         app.collect_telemetry_updates(&mut ui);
                     }
                 }
@@ -1241,6 +1633,13 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
         _ => {}
     }
 
+    let label_font = UI_STYLE.with(|c| {
+        c.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|s| s.font_small))
+            .unwrap_or_default()
+    });
+
     APP_STATE.with(|cell| {
         let Ok(mut borrow) = cell.try_borrow_mut() else {
             return;
@@ -1250,6 +1649,59 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
         };
 
         match id {
+            ID_BTN_PREVIEW_TOGGLE => {
+                app.config.preview_enabled = !app.config.preview_enabled;
+                let en = app.config.preview_enabled;
+                UI_STYLE.with(|s| {
+                    if let Ok(b) = s.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            st.preview_active.store(en, Ordering::Relaxed);
+                        }
+                    }
+                });
+                ui.set_texts.push((
+                    app.ctrls.btn_preview_toggle,
+                    if en { "Pause Preview" } else { "Enable Preview" }.to_string(),
+                ));
+                ui.repaint_hwnds.push(app.ctrls.btn_preview_toggle);
+                ui.set_preview_timer = Some(en);
+                if en {
+                    app.update_preview_frame(label_font);
+                }
+                ui.repaint_rects.push(app.viewport_rect());
+                let _ = app.config.save();
+            }
+            ID_COMBO_CAP_MODE if notif == CBN_SELCHANGE => {
+                app.config.capture_mode =
+                    CaptureMode::from_index(combo_get_sel(app.ctrls.combo_cap_mode));
+                app.prepare_target_dropdown(hwnd, &mut ui);
+                let _ = app.config.save();
+                ui.repaint_rects.push(app.preview_canvas_rect());
+            }
+            ID_BTN_REFRESH_SRC => {
+                app.prepare_target_dropdown(hwnd, &mut ui);
+                ui.set_texts.push((
+                    app.ctrls.lbl_status,
+                    "Refreshed displays and open windows".into(),
+                ));
+            }
+            ID_BTN_BROWSE_PNG => {
+                browse_png = true;
+            }
+            ID_BTN_CLEAR_PNG => {
+                app.config.image_overlay_path = None;
+                app.config.image_overlay_enabled = false;
+                ui.set_checks.push((app.ctrls.chk_image, false));
+                ui.set_texts.push((
+                    app.ctrls.lbl_png_name,
+                    format_png_label(None),
+                ));
+                if app.config.preview_enabled {
+                    app.update_preview_frame(label_font);
+                }
+                ui.repaint_rects.push(app.preview_canvas_rect());
+                let _ = app.config.save();
+            }
             ID_COMBO_PLATFORM if notif == CBN_SELCHANGE => {
                 let prev = app.config.platform;
                 let url = get_window_text(app.ctrls.edit_url);
@@ -1272,7 +1724,9 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
                 ui.repaint_hwnds.push(app.ctrls.edit_key);
                 ui.repaint_hwnds.push(app.ctrls.btn_show_key);
             }
-            ID_CHK_GAME_AUDIO
+            ID_CHK_WEBCAM
+            | ID_CHK_IMAGE
+            | ID_CHK_GAME_AUDIO
             | ID_CHK_MIC_AUDIO
             | ID_CHK_NOISE_GATE
             | ID_CHK_TRAY
@@ -1281,12 +1735,29 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
             | ID_CHK_RECONNECT => {
                 app.sync_config_from_ui();
                 let _ = app.config.save();
+                if app.config.preview_enabled {
+                    app.update_preview_frame(label_font);
+                    ui.repaint_rects.push(app.preview_canvas_rect());
+                }
             }
-            ID_COMBO_QUALITY | ID_COMBO_ASPECT | ID_COMBO_ENCODER | ID_COMBO_MIC_DEV
+            ID_COMBO_CAP_TARGET
+            | ID_COMBO_WEBCAM
+            | ID_COMBO_WEBCAM_POS
+            | ID_COMBO_WEBCAM_SIZE
+            | ID_COMBO_IMG_POS
+            | ID_COMBO_IMG_SIZE
+            | ID_COMBO_QUALITY
+            | ID_COMBO_ASPECT
+            | ID_COMBO_ENCODER
+            | ID_COMBO_MIC_DEV
                 if notif == CBN_SELCHANGE =>
             {
                 app.sync_config_from_ui();
                 let _ = app.config.save();
+                if app.config.preview_enabled {
+                    app.update_preview_frame(label_font);
+                    ui.repaint_rects.push(app.preview_canvas_rect());
+                }
             }
             ID_BTN_GO_LIVE => {
                 app.toggle_live_stream(false, &mut ui);
@@ -1302,6 +1773,59 @@ unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
         let _ = SendMessageW(edit_key, EM_SETPASSWORDCHAR, WPARAM(mask_char), LPARAM(0));
     }
     ui.apply(hwnd);
+
+    // Run native Windows file picker OUTSIDE any APP_STATE borrow
+    if browse_png {
+        if let Some(chosen) = pick_png_file_dialog(hwnd) {
+            let mut post_ui = DeferredUi::default();
+            APP_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.config.image_overlay_path = Some(chosen.clone());
+                        app.config.image_overlay_enabled = true;
+                        post_ui.set_checks.push((app.ctrls.chk_image, true));
+                        post_ui.set_texts.push((
+                            app.ctrls.lbl_png_name,
+                            format_png_label(Some(&chosen)),
+                        ));
+                        let _ = app.config.save();
+                        if app.config.preview_enabled {
+                            app.update_preview_frame(label_font);
+                        }
+                        post_ui.repaint_rects.push(app.preview_canvas_rect());
+                    }
+                }
+            });
+            post_ui.apply(hwnd);
+        }
+    }
+}
+
+unsafe fn pick_png_file_dialog(owner: HWND) -> Option<String> {
+    let mut file_buf = vec![0u16; 512];
+    let filter: Vec<u16> = "PNG Images (*.png)\0*.png\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if GetOpenFileNameW(&mut ofn).as_bool() {
+        let len = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        let path = String::from_utf16_lossy(&file_buf[..len]);
+        if !path.is_empty() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 unsafe fn update_tray_icon(hwnd: HWND, tip: &str, icon_state: Option<u8>) {
@@ -1346,7 +1870,6 @@ unsafe fn paint_window(hwnd: HWND) {
             return;
         };
 
-        // Always fill background cleanly
         FillRect(hdc, &ps.rcPaint, st.brush_bg);
 
         APP_STATE.with(|app_cell| {
@@ -1359,11 +1882,16 @@ unsafe fn paint_window(hwnd: HWND) {
             let s = |px: i32| app.s(px);
 
             let cards = [
-                (s(16), s(14), s(524), s(98), None),
-                (s(16), s(110), s(524), s(246), Some("STREAM DESTINATION")),
-                (s(16), s(256), s(524), s(354), Some("ZERO-COPY GPU VIDEO")),
-                (s(16), s(364), s(524), s(512), Some("NATIVE WASAPI AUDIO MIXER")),
-                (s(16), s(518), s(524), s(554), None),
+                (s(14), s(10), s(686), s(84), None),
+                (
+                    s(14),
+                    s(92),
+                    s(686),
+                    s(340),
+                    Some("LIVE PREVIEW  (16:9 — auto-pauses in tray for Max Game FPS)"),
+                ),
+                (s(14), s(348), s(344), s(602), Some("SOURCES")),
+                (s(356), s(348), s(686), s(602), Some("AUDIO MIXER & STREAM")),
             ];
 
             let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
@@ -1378,25 +1906,25 @@ unsafe fn paint_window(hwnd: HWND) {
                     SetTextColor(hdc, COL_MUTED);
                     let _ = SelectObject(hdc, HGDIOBJ(st.font_section.0));
                     let mut rc = RECT {
-                        left: l + s(14),
-                        top: t + s(8),
-                        right: r - s(14),
-                        bottom: t + s(26),
+                        left: l + s(12),
+                        top: t + s(7),
+                        right: r - s(130),
+                        bottom: t + s(24),
                     };
                     let mut wide = to_wide(lbl);
                     DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE);
                 }
             }
 
-            // Header title & hardware summary
+            // Header Title & Hardware
             SetBkMode(hdc, TRANSPARENT);
             let _ = SelectObject(hdc, HGDIOBJ(st.font_title.0));
             SetTextColor(hdc, COL_TEXT);
             let mut rc_title = RECT {
-                left: s(30),
-                top: s(22),
-                right: s(320),
-                bottom: s(48),
+                left: s(28),
+                top: s(15),
+                right: s(240),
+                bottom: s(38),
             };
             let mut w_title = to_wide("StreamFry");
             DrawTextW(hdc, &mut w_title, &mut rc_title, DT_LEFT | DT_SINGLELINE);
@@ -1404,10 +1932,10 @@ unsafe fn paint_window(hwnd: HWND) {
             let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
             SetTextColor(hdc, COL_MUTED);
             let mut rc_hw = RECT {
-                left: s(30),
-                top: s(48),
-                right: s(400),
-                bottom: s(68),
+                left: s(28),
+                top: s(38),
+                right: s(552),
+                bottom: s(56),
             };
             let mut w_hw = to_wide(&app.hardware.summary_line());
             DrawTextW(
@@ -1430,14 +1958,14 @@ unsafe fn paint_window(hwnd: HWND) {
             let pill_pen = CreatePen(PS_SOLID, 1, pill_col);
             let _ = SelectObject(hdc, HGDIOBJ(pill_brush.0));
             let _ = SelectObject(hdc, HGDIOBJ(pill_pen.0));
-            let _ = RoundRect(hdc, s(404), s(24), s(512), s(48), s(12), s(12));
+            let _ = RoundRect(hdc, s(564), s(18), s(674), s(40), s(11), s(11));
             let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
             SetTextColor(hdc, COLORREF(0x00FF_FFFF));
             let mut rc_pill = RECT {
-                left: s(404),
-                top: s(24),
-                right: s(512),
-                bottom: s(48),
+                left: s(564),
+                top: s(18),
+                right: s(674),
+                bottom: s(40),
             };
             let mut w_pill = to_wide(pill_txt);
             DrawTextW(
@@ -1452,7 +1980,7 @@ unsafe fn paint_window(hwnd: HWND) {
             let _ = DeleteObject(HGDIOBJ(pill_pen.0));
             let _ = DeleteObject(HGDIOBJ(pen.0));
 
-            // Live stats bar inside header
+            // Telemetry line
             let stats_line = format!(
                 "Time: {}    |    {:.1} fps    |    {:.0} kbps    |    Drop: {}    |    RAM: {:.1} MB",
                 format_uptime(app.telemetry.elapsed_secs),
@@ -1464,13 +1992,38 @@ unsafe fn paint_window(hwnd: HWND) {
             let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
             SetTextColor(hdc, COL_TEXT);
             let mut rc_stats = RECT {
-                left: s(30),
-                top: s(72),
-                right: s(512),
-                bottom: s(92),
+                left: s(28),
+                top: s(58),
+                right: s(674),
+                bottom: s(76),
             };
             let mut w_stats = to_wide(&stats_line);
             DrawTextW(hdc, &mut w_stats, &mut rc_stats, DT_LEFT | DT_SINGLELINE);
+
+            // Live Preview Viewport & 16:9 Canvas
+            let vp = app.viewport_rect();
+            FillRect(hdc, &vp, st.brush_viewport);
+            FrameRect(hdc, &vp, st.brush_border);
+
+            let canvas = app.preview_canvas_rect();
+            if app.config.preview_enabled {
+                if let Some(ref surf) = app.preview {
+                    surf.blit_to(hdc, canvas);
+                }
+                FrameRect(hdc, &canvas, st.brush_border);
+            } else {
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COL_MUTED);
+                let _ = SelectObject(hdc, HGDIOBJ(st.font_body.0));
+                let mut msg_rc = vp;
+                let mut paused_txt = to_wide("Preview Paused — 0% Preview GPU/CPU Load (Max Game FPS)");
+                DrawTextW(
+                    hdc,
+                    &mut paused_txt,
+                    &mut msg_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
 
             // Audio level meters
             draw_meter(
@@ -1552,6 +2105,13 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
                     COL_BTN_SEC
                 }
             }
+            ID_BTN_PREVIEW_TOGGLE => {
+                if st.preview_active.load(Ordering::Relaxed) {
+                    COL_BTN_SEC
+                } else {
+                    COL_GREEN
+                }
+            }
             _ => COL_BTN_SEC,
         };
 
@@ -1559,7 +2119,7 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
         let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
         let old_b = SelectObject(hdc, HGDIOBJ(fill.0));
         let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
         let _ = SelectObject(hdc, old_b);
         let _ = SelectObject(hdc, old_p);
         let _ = DeleteObject(HGDIOBJ(fill.0));
@@ -1900,6 +2460,19 @@ unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
     let _ = DeleteObject(HGDIOBJ(color_bmp.0));
     let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
     icon
+}
+
+fn format_png_label(path: Option<&str>) -> String {
+    match path {
+        Some(p) if !p.trim().is_empty() => {
+            let name = Path::new(p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(p);
+            format!("File: {name}")
+        }
+        _ => "No PNG selected (logo or 16:9 frame)".into(),
+    }
 }
 
 fn combo_add(hwnd: HWND, text: &str) {
