@@ -1,34 +1,34 @@
 use crate::audio::{list_microphones, AudioControls, AudioDevice};
 use crate::config::{
-    build_publish_url, AppConfig, AspectMode, EncoderKind, Platform, QualityPreset,
+    build_publish_url, AppConfig, CaptureMode, ScenePreset,
 };
-use crate::hardware::HardwareInfo;
-use crate::streamer::{StreamEngine, StreamJobConfig, StreamState, StreamTarget, StreamTelemetry};
+use crate::dialogs::{show_settings_dialog, show_sources_dialog};
+use crate::hardware::{list_capturable_windows, HardwareInfo, WindowInfo};
+use crate::preview::{PreviewParams, PreviewSurface};
+use crate::streamer::{
+    StreamEngine, StreamJobConfig, StreamSources, StreamState, StreamTarget, StreamTelemetry,
+};
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateBitmap, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-    EndPaint, FillRect, FrameRect, InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD,
-    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, TRANSPARENT,
+    BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
+    HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES,
-    INITCOMMONCONTROLSEX, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TBS_NOTICKS,
-};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_F10, VK_F9,
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_F10, VK_F9,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -36,62 +36,48 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, KillTimer, MessageBoxW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, ICONINFO, MB_ICONERROR, MB_OK, MF_SEPARATOR,
-    MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_HSCROLL, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO,
+    IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_VISIBLE,
 };
 
-const TBM_GETPOS: u32 = 0x0400;
-const EM_SETPASSWORDCHAR: u32 = 0x00CC;
-const SS_LEFT: u32 = 0x0000;
+// Streamlabs Desktop Dark Teal-Slate Palette (Win32 COLORREF = 0x00BBGGRR)
+const COL_CHROME: COLORREF = COLORREF(0x002D_2417); // #17242D top/bottom bars & chrome
+const COL_WELL: COLORREF = COLORREF(0x001D_1609); // #09161D dark inner wells & lists
+const COL_CANVAS: COLORREF = COLORREF(0x0000_0000); // #000000 pure black 16:9 canvas
+const COL_ROW_SEL: COLORREF = COLORREF(0x003F_382B); // #2B383F selected scene/source
+const COL_ROW_HOV: COLORREF = COLORREF(0x0033_2B1E); // #1E2B33 hover state
+const COL_BORDER: COLORREF = COLORREF(0x003D_3424); // #24343D subtle divider
+const COL_PILL_BG: COLORREF = COLORREF(0x0049_263E); // #3E2649 subtle purple chip (like screenshot)
+const COL_MINT: COLORREF = COLORREF(0x00D2_F580); // #80F5D2 iconic Streamlabs mint-teal
+const COL_MINT_TEXT: COLORREF = COLORREF(0x001D_1609); // #09161D dark text on mint
+const COL_RED: COLORREF = COLORREF(0x0040_56F8); // #F85640 REC / End Stream
+const COL_AMBER: COLORREF = COLORREF(0x000B_9EF5); // #F59E0B connecting/testing
+const COL_TEXT: COLORREF = COLORREF(0x00F9_F6F0); // #F0F6F9 primary white
+const COL_MUTED: COLORREF = COLORREF(0x00AD_A38F); // #8FA3AD muted slate
+const COL_SLIDER_TRK: COLORREF = COLORREF(0x005E_5648); // #48565E slider track
+const COL_TOGGLE_OFF: COLORREF = COLORREF(0x004A_4030); // #30404A off switch bg
 
-// Palette (Dark Slate)
-const COL_BG: COLORREF = COLORREF(0x001C_1613); // #13161C (BGR)
-const COL_CARD: COLORREF = COLORREF(0x002B_211C); // #1C212B
-const COL_INPUT: COLORREF = COLORREF(0x0036_2A24); // #242A36
-const COL_BORDER: COLORREF = COLORREF(0x0046_362E); // #2E3646
-const COL_TEXT: COLORREF = COLORREF(0x00F9_F5F1); // #F1F5F9
-const COL_MUTED: COLORREF = COLORREF(0x00B8_A394); // #94A3B8
-const COL_BLUE: COLORREF = COLORREF(0x00F6_823B); // #3B82F6
-const COL_RED: COLORREF = COLORREF(0x0044_44EF); // #EF4444
-const COL_GREEN: COLORREF = COLORREF(0x0081_B910); // #10B981
-const COL_AMBER: COLORREF = COLORREF(0x000B_9EF5); // #F59E0B
-const COL_BTN_SEC: COLORREF = COLORREF(0x003D_312A); // #2A313D
+// Meter colors (dim background + bright active)
+const COL_M_G_DIM: COLORREF = COLORREF(0x0036_421E);
+const COL_M_Y_DIM: COLORREF = COLORREF(0x001E_4048);
+const COL_M_R_DIM: COLORREF = COLORREF(0x0024_244C);
+const COL_M_G_ON: COLORREF = COLORREF(0x00A6_E62E);
+const COL_M_Y_ON: COLORREF = COLORREF(0x0042_C5F5);
+const COL_M_R_ON: COLORREF = COLORREF(0x0040_56F8);
 
-// Control IDs
-const ID_COMBO_PLATFORM: i32 = 101;
-const ID_EDIT_URL: i32 = 102;
-const ID_EDIT_KEY: i32 = 103;
-const ID_BTN_SHOW_KEY: i32 = 104;
-const ID_COMBO_QUALITY: i32 = 105;
-const ID_COMBO_ASPECT: i32 = 106;
-const ID_COMBO_ENCODER: i32 = 107;
-const ID_CHK_GAME_AUDIO: i32 = 108;
-const ID_SLIDER_GAME: i32 = 109;
-const ID_LBL_GAME_PCT: i32 = 110;
-const ID_CHK_MIC_AUDIO: i32 = 111;
-const ID_SLIDER_MIC: i32 = 112;
-const ID_LBL_MIC_PCT: i32 = 113;
-const ID_COMBO_MIC_DEV: i32 = 114;
-const ID_CHK_NOISE_GATE: i32 = 115;
-const ID_CHK_TRAY: i32 = 116;
-const ID_CHK_BEEP: i32 = 117;
-const ID_CHK_CURSOR: i32 = 118;
-const ID_CHK_RECONNECT: i32 = 119;
-const ID_BTN_GO_LIVE: i32 = 120;
-const ID_BTN_TEST: i32 = 121;
-const ID_LBL_STATUS: i32 = 122;
+// Base DIP dimensions (exact widescreen Streamlabs proportions)
+const CLIENT_W: i32 = 1044;
+const CLIENT_H: i32 = 636;
+const WIN_W: i32 = 1060;
+const WIN_H: i32 = 674;
 
 // Tray menu IDs
 const ID_TRAY_SHOW: usize = 501;
@@ -99,50 +85,82 @@ const ID_TRAY_TOGGLE_LIVE: usize = 502;
 const ID_TRAY_TOGGLE_MIC: usize = 503;
 const ID_TRAY_QUIT: usize = 504;
 
-// Custom messages, timers, hotkeys
+// Messages, Timers, Hotkeys
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const TIMER_TELEMETRY: usize = 1;
+const TIMER_PREVIEW: usize = 2;
+const PREVIEW_INTERVAL_MS: u32 = 90;
 const HOTKEY_LIVE: i32 = 1;
 const HOTKEY_MIC: i32 = 2;
 const SIZE_MINIMIZED: usize = 1;
 
-// Separate immutable paint/style resources from mutable app state so synchronous
-// Win32 callbacks (WM_CTLCOLOR*, WM_DRAWITEM) can NEVER cause a RefCell borrow conflict.
-thread_local! {
-    static UI_STYLE: RefCell<Option<UiStyle>> = const { RefCell::new(None) };
-    static APP_STATE: RefCell<Option<AppUi>> = const { RefCell::new(None) };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    None,
+    GameSlider,
+    MicSlider,
 }
 
-struct UiStyle {
-    brush_bg: HBRUSH,
-    brush_card: HBRUSH,
-    brush_input: HBRUSH,
-    brush_border: HBRUSH,
-    font_title: HFONT,
-    font_section: HFONT,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitAction {
+    TogglePreview,
+    ToggleTray,
+    OpenSettings,
+    OpenSources,
+    RefreshSources,
+    SelectScene(usize),
+    ToggleSource(usize),
+    ConfigureSource(usize),
+    GameSlider,
+    MicSlider,
+    ToggleGameMute,
+    ToggleMicMute,
+    ToggleRec,
+    ToggleLive,
+}
+
+struct HitBox {
+    rc: RECT,
+    action: HitAction,
+}
+
+struct StudioGdi {
+    font_brand: HFONT,
+    font_heading: HFONT,
     font_body: HFONT,
     font_small: HFONT,
-    font_btn: HFONT,
+    font_bold: HFONT,
+    font_micro: HFONT,
     icon_ready: HICON,
     icon_live: HICON,
     icon_test: HICON,
-    lbl_status: HWND,
-    btn_live_active: AtomicBool,
-    btn_test_active: AtomicBool,
 }
 
-impl Drop for UiStyle {
+impl StudioGdi {
+    unsafe fn new(s: impl Fn(i32) -> i32) -> Self {
+        Self {
+            font_brand: make_font(s(16), FW_BOLD.0 as i32),
+            font_heading: make_font(s(14), FW_SEMIBOLD.0 as i32),
+            font_body: make_font(s(13), FW_NORMAL.0 as i32),
+            font_small: make_font(s(12), FW_NORMAL.0 as i32),
+            font_bold: make_font(s(13), FW_BOLD.0 as i32),
+            font_micro: make_font(s(11), FW_SEMIBOLD.0 as i32),
+            icon_ready: create_dot_icon(0x80, 0xF5, 0xD2),
+            icon_live: create_dot_icon(0xF8, 0x56, 0x40),
+            icon_test: create_dot_icon(0xF5, 0x9E, 0x0B),
+        }
+    }
+}
+
+impl Drop for StudioGdi {
     fn drop(&mut self) {
         unsafe {
-            let _ = DeleteObject(HGDIOBJ(self.brush_bg.0));
-            let _ = DeleteObject(HGDIOBJ(self.brush_card.0));
-            let _ = DeleteObject(HGDIOBJ(self.brush_input.0));
-            let _ = DeleteObject(HGDIOBJ(self.brush_border.0));
-            let _ = DeleteObject(HGDIOBJ(self.font_title.0));
-            let _ = DeleteObject(HGDIOBJ(self.font_section.0));
+            let _ = DeleteObject(HGDIOBJ(self.font_brand.0));
+            let _ = DeleteObject(HGDIOBJ(self.font_heading.0));
             let _ = DeleteObject(HGDIOBJ(self.font_body.0));
             let _ = DeleteObject(HGDIOBJ(self.font_small.0));
-            let _ = DeleteObject(HGDIOBJ(self.font_btn.0));
+            let _ = DeleteObject(HGDIOBJ(self.font_bold.0));
+            let _ = DeleteObject(HGDIOBJ(self.font_micro.0));
             let _ = DestroyIcon(self.icon_ready);
             let _ = DestroyIcon(self.icon_live);
             let _ = DestroyIcon(self.icon_test);
@@ -150,174 +168,97 @@ impl Drop for UiStyle {
     }
 }
 
-struct Controls {
-    combo_platform: HWND,
-    edit_url: HWND,
-    edit_key: HWND,
-    btn_show_key: HWND,
-    combo_quality: HWND,
-    combo_aspect: HWND,
-    combo_encoder: HWND,
-    chk_game: HWND,
-    slider_game: HWND,
-    lbl_game_pct: HWND,
-    chk_mic: HWND,
-    slider_mic: HWND,
-    lbl_mic_pct: HWND,
-    combo_mic_dev: HWND,
-    chk_noise_gate: HWND,
-    chk_tray: HWND,
-    chk_beep: HWND,
-    chk_cursor: HWND,
-    chk_reconnect: HWND,
-    btn_go_live: HWND,
-    btn_test: HWND,
-    lbl_status: HWND,
-}
-
-/// Deferred Win32 UI updates applied AFTER `APP_STATE` borrow is released.
 #[derive(Default)]
-struct DeferredUi {
-    set_texts: Vec<(HWND, String)>,
-    set_checks: Vec<(HWND, bool)>,
-    repaint_rects: Vec<RECT>,
-    repaint_hwnds: Vec<HWND>,
+struct DeferredAction {
+    open_settings: bool,
+    open_sources: bool,
     error_popup: Option<String>,
     hide_to_tray: bool,
     restore_from_tray: bool,
+    set_preview_timer: Option<bool>,
     tray_tip: Option<(String, Option<u8>)>,
+    repaint: bool,
     destroy_window: bool,
 }
 
-impl DeferredUi {
-    fn apply(self, main_hwnd: HWND) {
+impl DeferredAction {
+    fn apply(self, hwnd: HWND) {
         unsafe {
-            for (h, checked) in self.set_checks {
-                set_checked(h, checked);
+            if let Some((tip, icon_state)) = self.tray_tip {
+                update_tray_icon(hwnd, &tip, icon_state);
             }
-            for (h, text) in self.set_texts {
-                set_window_text(h, &text);
-            }
-            for rc in self.repaint_rects {
-                let _ = InvalidateRect(main_hwnd, Some(&rc), false);
-            }
-            for h in self.repaint_hwnds {
-                let _ = InvalidateRect(h, None, false);
-            }
-            if let Some((tip, new_icon_state)) = self.tray_tip {
-                update_tray_icon(main_hwnd, &tip, new_icon_state);
+            if let Some(en) = self.set_preview_timer {
+                if en {
+                    let _ = SetTimer(hwnd, TIMER_PREVIEW, PREVIEW_INTERVAL_MS, None);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_PREVIEW);
+                }
             }
             if self.hide_to_tray {
-                let _ = ShowWindow(main_hwnd, SW_HIDE);
-                let _ = SetTimer(main_hwnd, TIMER_TELEMETRY, 1500, None);
+                let _ = KillTimer(hwnd, TIMER_PREVIEW);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = SetTimer(hwnd, TIMER_TELEMETRY, 1500, None);
             }
             if self.restore_from_tray {
-                let _ = SetTimer(main_hwnd, TIMER_TELEMETRY, 250, None);
-                let _ = ShowWindow(main_hwnd, SW_RESTORE);
-                let _ = ShowWindow(main_hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(main_hwnd);
+                let _ = SetTimer(hwnd, TIMER_TELEMETRY, 250, None);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if self.repaint {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             if let Some(err) = self.error_popup {
-                let wide_msg = to_wide(&err);
+                let wide = to_wide(&err);
                 MessageBoxW(
-                    main_hwnd,
-                    PCWSTR(wide_msg.as_ptr()),
+                    hwnd,
+                    PCWSTR(wide.as_ptr()),
                     w!("StreamFry"),
                     MB_OK | MB_ICONERROR,
                 );
             }
+            if self.open_settings {
+                open_settings_modal(hwnd);
+            }
+            if self.open_sources {
+                open_sources_modal(hwnd);
+            }
             if self.destroy_window {
-                let _ = DestroyWindow(main_hwnd);
+                let _ = DestroyWindow(hwnd);
             }
         }
     }
 }
 
-struct AppUi {
+struct StudioApp {
     dpi: u32,
-    ctrls: Controls,
+    gdi: StudioGdi,
     config: AppConfig,
     hardware: HardwareInfo,
+    windows: Vec<WindowInfo>,
     mics: Vec<AudioDevice>,
     audio_controls: Arc<AudioControls>,
     engine: StreamEngine,
+    preview: Option<PreviewSurface>,
     telemetry: StreamTelemetry,
-    key_visible: bool,
+    hit_boxes: Vec<HitBox>,
+    hover_action: Option<HitAction>,
+    drag: DragTarget,
+    game_slider_rc: RECT,
+    mic_slider_rc: RECT,
     in_tray: bool,
     tray_added: bool,
     last_tray_state: u8,
-    last_live_label: String,
-    last_test_label: String,
-    last_status_label: String,
     quitting: bool,
 }
 
-impl AppUi {
+thread_local! {
+    static APP: RefCell<Option<StudioApp>> = const { RefCell::new(None) };
+}
+
+impl StudioApp {
     fn s(&self, px: i32) -> i32 {
         (px * self.dpi as i32 + 48) / 96
-    }
-
-    fn header_rect(&self) -> RECT {
-        RECT {
-            left: self.s(16),
-            top: self.s(14),
-            right: self.s(524),
-            bottom: self.s(98),
-        }
-    }
-
-    fn game_meter_rect(&self) -> RECT {
-        RECT {
-            left: self.s(398),
-            top: self.s(412),
-            right: self.s(510),
-            bottom: self.s(424),
-        }
-    }
-
-    fn mic_meter_rect(&self) -> RECT {
-        RECT {
-            left: self.s(398),
-            top: self.s(448),
-            right: self.s(510),
-            bottom: self.s(460),
-        }
-    }
-
-    fn sync_config_from_ui(&mut self) {
-        let p = self.config.platform;
-        let url = get_window_text(self.ctrls.edit_url);
-        let key = get_window_text(self.ctrls.edit_key);
-        self.config.set_ingest_url(p, url);
-        self.config.set_stream_key(p, &key);
-
-        let q_idx = combo_get_sel(self.ctrls.combo_quality);
-        self.config.quality = QualityPreset::from_index(q_idx);
-
-        let a_idx = combo_get_sel(self.ctrls.combo_aspect);
-        self.config.aspect_mode = AspectMode::from_index(a_idx);
-
-        let e_idx = combo_get_sel(self.ctrls.combo_encoder);
-        self.config.encoder = EncoderKind::from_index(e_idx);
-
-        let m_idx = combo_get_sel(self.ctrls.combo_mic_dev);
-        self.config.mic_device_id = if m_idx == 0 {
-            None
-        } else {
-            self.mics.get(m_idx - 1).map(|d| d.id.clone())
-        };
-
-        self.config.game_audio_enabled = is_checked(self.ctrls.chk_game);
-        self.config.game_volume_pct = trackbar_pos(self.ctrls.slider_game);
-        self.config.mic_enabled = is_checked(self.ctrls.chk_mic);
-        self.config.mic_volume_pct = trackbar_pos(self.ctrls.slider_mic);
-        self.config.mic_noise_gate = is_checked(self.ctrls.chk_noise_gate);
-        self.config.minimize_to_tray = is_checked(self.ctrls.chk_tray);
-        self.config.beep_on_hotkey = is_checked(self.ctrls.chk_beep);
-        self.config.draw_mouse = is_checked(self.ctrls.chk_cursor);
-        self.config.auto_reconnect = is_checked(self.ctrls.chk_reconnect);
-
-        self.push_audio_atomics();
     }
 
     fn push_audio_atomics(&self) {
@@ -338,33 +279,101 @@ impl AppUi {
             .store(self.config.mic_noise_gate, Ordering::Relaxed);
     }
 
-    fn load_platform_fields(&mut self, platform: Platform, ui: &mut DeferredUi) {
-        self.config.platform = platform;
-        let url = self.config.ingest_url(platform);
-        let key = self.config.get_stream_key(platform);
-        ui.set_texts.push((self.ctrls.edit_url, url));
-        ui.set_texts.push((self.ctrls.edit_key, key));
+    fn selected_window_hwnd(&self) -> Option<isize> {
+        let title = self.config.window_title.as_deref()?;
+        self.windows.iter().find(|w| w.title == title).map(|w| w.hwnd)
     }
 
-    fn toggle_live_stream(&mut self, from_hotkey: bool, ui: &mut DeferredUi) {
+    fn update_preview_frame(&mut self) {
+        if !self.config.preview_enabled || self.in_tray {
+            return;
+        }
+        let disp = self.hardware.display_by_index(self.config.display_index);
+        let win_hwnd = if self.config.capture_mode == CaptureMode::Window {
+            self.selected_window_hwnd()
+        } else {
+            None
+        };
+        let params = PreviewParams {
+            capture_mode: self.config.capture_mode,
+            display: &disp,
+            window_hwnd: win_hwnd,
+            aspect_mode: self.config.aspect_mode,
+            webcam_enabled: self.config.webcam_enabled,
+            webcam_name: self.config.webcam_name.as_deref(),
+            webcam_corner: self.config.webcam_corner,
+            webcam_size: self.config.webcam_size,
+            image_enabled: self.config.image_overlay_enabled,
+            image_path: self.config.image_overlay_path.as_deref(),
+            image_corner: self.config.image_overlay_corner,
+            image_size: self.config.image_overlay_size,
+        };
+        let font = self.gdi.font_small;
+        if let Some(ref mut surf) = self.preview {
+            surf.update_frame(&params, font);
+        }
+    }
+
+    fn build_stream_sources(&self) -> StreamSources {
+        let display = self.hardware.display_by_index(self.config.display_index);
+        StreamSources {
+            capture_mode: self.config.capture_mode,
+            display,
+            window_title: self.config.window_title.clone(),
+            webcam_enabled: self.config.webcam_enabled,
+            webcam_name: self.config.webcam_name.clone(),
+            webcam_corner: self.config.webcam_corner,
+            webcam_size: self.config.webcam_size,
+            image_enabled: self.config.image_overlay_enabled,
+            image_path: self.config.image_overlay_path.as_ref().map(PathBuf::from),
+            image_corner: self.config.image_overlay_corner,
+            image_size: self.config.image_overlay_size,
+        }
+    }
+
+    fn apply_scene(&mut self, scene: ScenePreset) {
+        self.config.active_scene = scene;
+        match scene {
+            ScenePreset::GameplayMaxFps => {
+                self.config.capture_mode = CaptureMode::Display;
+                self.config.webcam_enabled = false;
+                self.config.image_overlay_enabled = false;
+            }
+            ScenePreset::GameplayWebcam => {
+                self.config.capture_mode = CaptureMode::Display;
+                self.config.webcam_enabled = true;
+                self.config.image_overlay_enabled = false;
+            }
+            ScenePreset::FullStudio => {
+                self.config.capture_mode = CaptureMode::Display;
+                self.config.webcam_enabled = true;
+                if self.config.image_overlay_path.is_some() {
+                    self.config.image_overlay_enabled = true;
+                }
+            }
+            ScenePreset::WindowFocus => {
+                self.config.capture_mode = CaptureMode::Window;
+                if self.config.window_title.is_none() {
+                    self.config.window_title = self.windows.first().map(|w| w.title.clone());
+                }
+            }
+        }
+        let _ = self.config.save();
+        self.update_preview_frame();
+    }
+
+    fn toggle_live(&mut self, from_hotkey: bool, out: &mut DeferredAction) {
         if self.engine.is_active() {
             self.engine.stop();
             if from_hotkey && self.config.beep_on_hotkey {
                 play_beep(440, 90);
             }
-            self.collect_telemetry_updates(ui);
+            self.refresh_telemetry(out);
             return;
         }
 
-        self.sync_config_from_ui();
-        let _ = self.config.save();
-
         let Some(ffmpeg_path) = self.hardware.ffmpeg_path.clone() else {
-            let msg = "FFmpeg was not found in PATH or beside streamfry.exe.\nInstall via: winget install Gyan.FFmpeg";
-            ui.set_texts
-                .push((self.ctrls.lbl_status, msg.to_string()));
-            self.last_status_label = msg.to_string();
-            ui.error_popup = Some(msg.to_string());
+            out.error_popup = Some("FFmpeg not found. Install via: winget install Gyan.FFmpeg".into());
             return;
         };
 
@@ -374,26 +383,25 @@ impl AppUi {
             Ok(u) => u,
             Err(msg) => {
                 if from_hotkey && self.config.beep_on_hotkey {
-                    play_beep(280, 150);
+                    play_beep(280, 140);
                 }
-                ui.set_texts.push((self.ctrls.lbl_status, msg.clone()));
-                self.last_status_label = msg.clone();
                 if !self.in_tray {
-                    ui.error_popup = Some(msg);
+                    out.open_settings = true;
+                    out.error_popup = Some(msg);
                 }
                 return;
             }
         };
 
-        let resolved_encoder = self.hardware.resolve_encoder(self.config.encoder);
         let job = StreamJobConfig {
             ffmpeg_path,
-            encoder: resolved_encoder,
+            encoder: self.hardware.resolve_encoder(self.config.encoder),
             quality: self.config.quality,
             aspect_mode: self.config.aspect_mode,
             draw_mouse: self.config.draw_mouse,
             auto_reconnect: self.config.auto_reconnect,
             mic_device_id: self.config.mic_device_id.clone(),
+            sources: self.build_stream_sources(),
             target: StreamTarget::Live {
                 publish_url,
                 secret_key: key,
@@ -402,138 +410,71 @@ impl AppUi {
         };
 
         if let Err(e) = self.engine.start(job, Arc::clone(&self.audio_controls)) {
-            ui.set_texts.push((self.ctrls.lbl_status, e.clone()));
-            self.last_status_label = e.clone();
-            ui.error_popup = Some(e);
+            out.error_popup = Some(e);
             return;
         }
-
         if from_hotkey && self.config.beep_on_hotkey {
             play_beep(880, 80);
         }
-        self.collect_telemetry_updates(ui);
+        self.refresh_telemetry(out);
     }
 
-    fn toggle_local_test(&mut self, ui: &mut DeferredUi) {
+    fn toggle_rec_test(&mut self, out: &mut DeferredAction) {
         if self.engine.is_active() {
             self.engine.stop();
-            self.collect_telemetry_updates(ui);
+            self.refresh_telemetry(out);
             return;
         }
-
-        self.sync_config_from_ui();
-        let _ = self.config.save();
-
         let Some(ffmpeg_path) = self.hardware.ffmpeg_path.clone() else {
-            let msg = "FFmpeg not found. Install via: winget install Gyan.FFmpeg";
-            ui.error_popup = Some(msg.to_string());
+            out.error_popup = Some("FFmpeg not found. Install via: winget install Gyan.FFmpeg".into());
             return;
         };
-
-        let out_mp4 = default_test_clip_path();
-        let resolved_encoder = self.hardware.resolve_encoder(self.config.encoder);
         let job = StreamJobConfig {
             ffmpeg_path,
-            encoder: resolved_encoder,
+            encoder: self.hardware.resolve_encoder(self.config.encoder),
             quality: self.config.quality,
             aspect_mode: self.config.aspect_mode,
             draw_mouse: self.config.draw_mouse,
             auto_reconnect: false,
             mic_device_id: self.config.mic_device_id.clone(),
+            sources: self.build_stream_sources(),
             target: StreamTarget::LocalTest {
-                save_mp4: Some(out_mp4),
+                save_mp4: Some(default_test_clip_path()),
             },
         };
-
         if let Err(e) = self.engine.start(job, Arc::clone(&self.audio_controls)) {
-            ui.error_popup = Some(e);
+            out.error_popup = Some(e);
             return;
         }
-        self.collect_telemetry_updates(ui);
+        self.refresh_telemetry(out);
     }
 
-    fn toggle_mic_mute(&mut self, from_hotkey: bool, ui: &mut DeferredUi) {
-        let next = !self.config.mic_enabled;
-        self.config.mic_enabled = next;
-        ui.set_checks.push((self.ctrls.chk_mic, next));
+    fn toggle_mic_mute(&mut self, from_hotkey: bool, out: &mut DeferredAction) {
+        self.config.mic_enabled = !self.config.mic_enabled;
         self.push_audio_atomics();
         let _ = self.config.save();
-
         if from_hotkey && self.config.beep_on_hotkey {
-            play_beep(if next { 740 } else { 360 }, 65);
+            play_beep(if self.config.mic_enabled { 740 } else { 360 }, 65);
         }
-        let msg = if next {
-            "Microphone unmuted (F10)"
-        } else {
-            "Microphone MUTED (F10)"
-        };
-        if self.last_status_label != msg {
-            self.last_status_label = msg.to_string();
-            ui.set_texts
-                .push((self.ctrls.lbl_status, msg.to_string()));
-        }
+        out.repaint = true;
     }
 
-    fn collect_telemetry_updates(&mut self, ui: &mut DeferredUi) {
+    fn refresh_telemetry(&mut self, out: &mut DeferredAction) {
         self.telemetry = self.engine.snapshot();
-
-        let active = self.engine.is_active();
-        let is_testing = matches!(self.telemetry.state, StreamState::Testing);
-        let live_btn_red = active && !is_testing;
-
-        // Publish button style atomics so WM_DRAWITEM never touches APP_STATE
-        UI_STYLE.with(|s| {
-            if let Some(st) = s.borrow().as_ref() {
-                st.btn_live_active.store(live_btn_red, Ordering::Relaxed);
-                st.btn_test_active.store(is_testing, Ordering::Relaxed);
-            }
-        });
-
-        let live_lbl = if live_btn_red {
-            "STOP STREAM (F9)"
-        } else {
-            "GO LIVE (F9)"
-        };
-        if self.last_live_label != live_lbl {
-            self.last_live_label = live_lbl.to_string();
-            ui.set_texts
-                .push((self.ctrls.btn_go_live, live_lbl.to_string()));
-            ui.repaint_hwnds.push(self.ctrls.btn_go_live);
-        }
-
-        let test_lbl = if is_testing {
-            "STOP LOCAL TEST"
-        } else {
-            "Local Test Clip (No Upload)"
-        };
-        if self.last_test_label != test_lbl {
-            self.last_test_label = test_lbl.to_string();
-            ui.set_texts
-                .push((self.ctrls.btn_test, test_lbl.to_string()));
-            ui.repaint_hwnds.push(self.ctrls.btn_test);
-        }
-
-        if self.last_status_label != self.telemetry.last_message {
-            self.last_status_label = self.telemetry.last_message.clone();
-            ui.set_texts
-                .push((self.ctrls.lbl_status, self.telemetry.last_message.clone()));
-        }
-
         if self.tray_added {
-            let (state_code, status_prefix) = match &self.telemetry.state {
+            let (code, prefix) = match &self.telemetry.state {
                 StreamState::Live => (1u8, "LIVE"),
-                StreamState::Testing => (2u8, "TEST"),
+                StreamState::Testing => (2u8, "REC"),
                 StreamState::Starting | StreamState::Reconnecting => (2u8, "CONN"),
                 StreamState::Error(_) => (3u8, "ERR"),
                 StreamState::Idle => (0u8, "READY"),
             };
-
             let tip = if matches!(
                 self.telemetry.state,
                 StreamState::Live | StreamState::Testing
             ) {
                 format!(
-                    "StreamFry {status_prefix} | {} | {:.0} fps | {:.0} kbps | {:.0} MB",
+                    "StreamFry {prefix} | {} | {:.0} fps | {:.0} kbps | {:.0} MB",
                     format_uptime(self.telemetry.elapsed_secs),
                     self.telemetry.fps,
                     self.telemetry.bitrate_kbps,
@@ -541,68 +482,202 @@ impl AppUi {
                 )
             } else {
                 format!(
-                    "StreamFry ({status_prefix}) | RAM {:.0} MB | F9=Live F10=Mic",
+                    "StreamFry ({prefix}) | RAM {:.0} MB | F9=Live F10=Mic",
                     self.telemetry.total_ram_mb
                 )
             };
-
-            let icon_change = if state_code != self.last_tray_state {
-                self.last_tray_state = state_code;
-                Some(state_code)
+            let icon_change = if code != self.last_tray_state {
+                self.last_tray_state = code;
+                Some(code)
             } else {
                 None
             };
-            ui.tray_tip = Some((tip, icon_change));
+            out.tray_tip = Some((tip, icon_change));
+        }
+        if !self.in_tray {
+            out.repaint = true;
+        }
+    }
+
+    fn update_slider_from_x(&mut self, x: i32) {
+        let rc = match self.drag {
+            DragTarget::GameSlider => self.game_slider_rc,
+            DragTarget::MicSlider => self.mic_slider_rc,
+            DragTarget::None => return,
+        };
+        let w = (rc.right - rc.left).max(1) as f32;
+        let frac = ((x - rc.left) as f32 / w).clamp(0.0, 1.0);
+        let pct = (frac * 200.0).round() as u32;
+        match self.drag {
+            DragTarget::GameSlider => {
+                self.config.game_volume_pct = pct;
+                if pct > 0 && !self.config.game_audio_enabled {
+                    self.config.game_audio_enabled = true;
+                }
+            }
+            DragTarget::MicSlider => {
+                self.config.mic_volume_pct = pct;
+                if pct > 0 && !self.config.mic_enabled {
+                    self.config.mic_enabled = true;
+                }
+            }
+            DragTarget::None => {}
+        }
+        self.push_audio_atomics();
+    }
+
+    fn rebuild_layout_hitboxes(&mut self) {
+        let dpi = self.dpi as i32;
+        let s = |px: i32| (px * dpi + 48) / 96;
+        self.hit_boxes.clear();
+
+        // Top toolbar controls
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(740), top: s(10), right: s(846), bottom: s(34) },
+            action: HitAction::TogglePreview,
+        });
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(858), top: s(10), right: s(944), bottom: s(34) },
+            action: HitAction::ToggleTray,
+        });
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(956), top: s(9), right: s(1030), bottom: s(34) },
+            action: HitAction::OpenSettings,
+        });
+
+        // Scenes header '+' & 4 scene rows
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(84), top: s(417), right: s(106), bottom: s(437) },
+            action: HitAction::OpenSources,
+        });
+        for i in 0..ScenePreset::ALL.len() {
+            let y0 = s(442 + i as i32 * 31);
+            self.hit_boxes.push(HitBox {
+                rc: RECT { left: s(16), top: y0, right: s(340), bottom: y0 + s(30) },
+                action: HitAction::SelectScene(i),
+            });
         }
 
-        if !self.in_tray {
-            ui.repaint_rects.push(self.header_rect());
-            ui.repaint_rects.push(self.game_meter_rect());
-            ui.repaint_rects.push(self.mic_meter_rect());
+        // Sources header '+' & Refresh
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(426), top: s(417), right: s(448), bottom: s(437) },
+            action: HitAction::OpenSources,
+        });
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(634), top: s(417), right: s(682), bottom: s(437) },
+            action: HitAction::RefreshSources,
+        });
+
+        // 4 source rows (left eye toggle, right config click)
+        for i in 0..4usize {
+            let y0 = s(442 + i as i32 * 31);
+            self.hit_boxes.push(HitBox {
+                rc: RECT { left: s(358), top: y0, right: s(392), bottom: y0 + s(30) },
+                action: HitAction::ToggleSource(i),
+            });
+            self.hit_boxes.push(HitBox {
+                rc: RECT { left: s(392), top: y0, right: s(682), bottom: y0 + s(30) },
+                action: HitAction::ConfigureSource(i),
+            });
         }
+
+        // Mixer header gear & 2 track sliders + mute buttons
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(998), top: s(417), right: s(1030), bottom: s(437) },
+            action: HitAction::OpenSettings,
+        });
+
+        self.game_slider_rc = RECT {
+            left: s(716),
+            top: s(480),
+            right: s(964),
+            bottom: s(500),
+        };
+        self.hit_boxes.push(HitBox {
+            rc: self.game_slider_rc,
+            action: HitAction::GameSlider,
+        });
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(972), top: s(476), right: s(1018), bottom: s(502) },
+            action: HitAction::ToggleGameMute,
+        });
+
+        self.mic_slider_rc = RECT {
+            left: s(716),
+            top: s(540),
+            right: s(964),
+            bottom: s(560),
+        };
+        self.hit_boxes.push(HitBox {
+            rc: self.mic_slider_rc,
+            action: HitAction::MicSlider,
+        });
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(972), top: s(536), right: s(1018), bottom: s(562) },
+            action: HitAction::ToggleMicMute,
+        });
+
+        // Bottom bar: Platform pill (left), REC circle, Settings circle, Go Live button (right)
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(16), top: s(594), right: s(196), bottom: s(624) },
+            action: HitAction::OpenSettings,
+        });
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(788), top: s(592), right: s(826), bottom: s(626) },
+            action: HitAction::ToggleRec,
+        });
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(838), top: s(592), right: s(874), bottom: s(626) },
+            action: HitAction::OpenSettings,
+        });
+        self.hit_boxes.push(HitBox {
+            rc: RECT { left: s(886), top: s(592), right: s(1028), bottom: s(626) },
+            action: HitAction::ToggleLive,
+        });
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<HitAction> {
+        for hb in &self.hit_boxes {
+            if x >= hb.rc.left && x <= hb.rc.right && y >= hb.rc.top && y <= hb.rc.bottom {
+                return Some(hb.action);
+            }
+        }
+        None
     }
 }
 
 pub fn run_app() {
     unsafe {
-        let icc = INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
-        };
-        let _ = InitCommonControlsEx(&icc);
-
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("StreamFryMainWindow");
-        let app_icon = create_dot_icon(0x10, 0xB9, 0x81);
+        let app_icon = create_dot_icon(0x80, 0xF5, 0xD2);
 
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
             hIcon: app_icon,
-            hbrBackground: CreateSolidBrush(COL_BG),
+            hbrBackground: HBRUSH::default(), // double-buffered WM_PAINT
             lpszClassName: class_name,
             ..Default::default()
         };
         RegisterClassW(&wc);
 
-        let base_w = 556;
-        let base_h = 678;
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
-        let x = ((scr_w - base_w) / 2).max(40);
-        let y = ((scr_h - base_h) / 2).max(30);
+        let x = ((scr_w - WIN_W) / 2).max(16);
+        let y = ((scr_h - WIN_H) / 2).max(16);
 
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE;
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("StreamFry — Zero-Bloat Gameplay Streamer"),
+            w!("StreamFry — Gameplay Studio"),
             style,
             x,
             y,
-            base_w,
-            base_h,
+            WIN_W,
+            WIN_H,
             None,
             None,
             hinstance,
@@ -610,7 +685,6 @@ pub fn run_app() {
         )
         .expect("CreateWindowExW failed");
 
-        // Enable Windows 11 dark title bar
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -619,14 +693,20 @@ pub fn run_app() {
             size_of::<BOOL>() as u32,
         );
 
-        // Resize to exact DPI-scaled client size
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let scaled_w = (556 * dpi as i32 + 48) / 96;
-        let scaled_h = (678 * dpi as i32 + 48) / 96;
-        let cx = ((scr_w - scaled_w) / 2).max(20);
-        let cy = ((scr_h - scaled_h) / 2).max(20);
+        let mut adj = RECT {
+            left: 0,
+            top: 0,
+            right: (CLIENT_W * dpi as i32 + 48) / 96,
+            bottom: (CLIENT_H * dpi as i32 + 48) / 96,
+        };
+        let _ = AdjustWindowRectExForDpi(&mut adj, style, false, WINDOW_EX_STYLE(0), dpi);
+        let scaled_w = adj.right - adj.left;
+        let scaled_h = adj.bottom - adj.top;
+        let cx = ((scr_w - scaled_w) / 2).max(10);
+        let cy = ((scr_h - scaled_h) / 2).max(10);
         let _ = SetWindowPos(hwnd, None, cx, cy, scaled_w, scaled_h, SWP_NOZORDER);
-        let _ = InvalidateRect(hwnd, None, true);
+        let _ = InvalidateRect(hwnd, None, false);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -646,176 +726,356 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
-            init_ui(hwnd);
+            init_studio(hwnd);
             LRESULT(0)
         }
+        WM_ERASEBKGND => LRESULT(1), // handled by double-buffered paint
         WM_PAINT => {
-            paint_window(hwnd);
+            paint_studio(hwnd);
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            let hdc = HDC(wparam.0 as *mut _);
-            let ctrl = HWND(lparam.0 as *mut _);
-            SetBkMode(hdc, TRANSPARENT);
-            let brush = UI_STYLE.with(|cell| {
-                if let Ok(borrow) = cell.try_borrow() {
-                    if let Some(st) = borrow.as_ref() {
-                        if ctrl == st.lbl_status {
-                            SetTextColor(hdc, COL_MUTED);
-                            return st.brush_bg;
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut need_repaint = false;
+            let mut hand = false;
+
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if app.drag != DragTarget::None {
+                            app.update_slider_from_x(x);
+                            need_repaint = true;
+                            hand = true;
+                        } else {
+                            let hit = app.hit_test(x, y);
+                            hand = hit.is_some();
+                            if app.hover_action != hit {
+                                app.hover_action = hit;
+                                need_repaint = true;
+                            }
                         }
-                        SetTextColor(hdc, COL_TEXT);
-                        SetBkColor(hdc, COL_CARD);
-                        return st.brush_card;
-                    }
-                }
-                HBRUSH::default()
-            });
-            LRESULT(brush.0 as isize)
-        }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            let hdc = HDC(wparam.0 as *mut _);
-            SetTextColor(hdc, COL_TEXT);
-            SetBkColor(hdc, COL_INPUT);
-            let brush = UI_STYLE.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().map(|s| s.brush_input))
-                    .unwrap_or_default()
-            });
-            LRESULT(brush.0 as isize)
-        }
-        WM_DRAWITEM => {
-            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
-            draw_owner_button(dis);
-            LRESULT(1)
-        }
-        WM_HSCROLL => {
-            let mut ui = DeferredUi::default();
-            APP_STATE.with(|cell| {
-                if let Ok(mut borrow) = cell.try_borrow_mut() {
-                    if let Some(app) = borrow.as_mut() {
-                        let g_pct = trackbar_pos(app.ctrls.slider_game);
-                        let m_pct = trackbar_pos(app.ctrls.slider_mic);
-                        if app.config.game_volume_pct != g_pct {
-                            app.config.game_volume_pct = g_pct;
-                            ui.set_texts
-                                .push((app.ctrls.lbl_game_pct, format!("{g_pct}%")));
-                        }
-                        if app.config.mic_volume_pct != m_pct {
-                            app.config.mic_volume_pct = m_pct;
-                            ui.set_texts
-                                .push((app.ctrls.lbl_mic_pct, format!("{m_pct}%")));
-                        }
-                        app.push_audio_atomics();
                     }
                 }
             });
-            ui.apply(hwnd);
+
+            if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                let _ = SetCursor(cur);
+            }
+            if need_repaint {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as i32;
-            let notif = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            handle_command(hwnd, id, notif);
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut out = DeferredAction::default();
+            let mut start_drag = false;
+
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if let Some(act) = app.hit_test(x, y) {
+                            match act {
+                                HitAction::TogglePreview => {
+                                    app.config.preview_enabled = !app.config.preview_enabled;
+                                    let en = app.config.preview_enabled;
+                                    out.set_preview_timer = Some(en);
+                                    if en {
+                                        app.update_preview_frame();
+                                    }
+                                    let _ = app.config.save();
+                                    out.repaint = true;
+                                }
+                                HitAction::ToggleTray => {
+                                    app.config.minimize_to_tray = !app.config.minimize_to_tray;
+                                    let _ = app.config.save();
+                                    out.repaint = true;
+                                }
+                                HitAction::OpenSettings => {
+                                    out.open_settings = true;
+                                }
+                                HitAction::OpenSources => {
+                                    out.open_sources = true;
+                                }
+                                HitAction::RefreshSources => {
+                                    app.windows = list_capturable_windows(hwnd);
+                                    app.update_preview_frame();
+                                    out.repaint = true;
+                                }
+                                HitAction::SelectScene(idx) => {
+                                    if let Some(&scene) = ScenePreset::ALL.get(idx) {
+                                        app.apply_scene(scene);
+                                        out.repaint = true;
+                                    }
+                                }
+                                HitAction::ToggleSource(idx) => {
+                                    match idx {
+                                        0 => app.config.capture_mode = CaptureMode::Display,
+                                        1 => {
+                                            app.config.capture_mode = CaptureMode::Window;
+                                            if app.config.window_title.is_none() {
+                                                app.windows = list_capturable_windows(hwnd);
+                                                app.config.window_title =
+                                                    app.windows.first().map(|w| w.title.clone());
+                                            }
+                                        }
+                                        2 => app.config.webcam_enabled = !app.config.webcam_enabled,
+                                        3 => {
+                                            if app.config.image_overlay_path.is_none() {
+                                                out.open_sources = true;
+                                            } else {
+                                                app.config.image_overlay_enabled =
+                                                    !app.config.image_overlay_enabled;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    let _ = app.config.save();
+                                    app.update_preview_frame();
+                                    out.repaint = true;
+                                }
+                                HitAction::ConfigureSource(_) => {
+                                    out.open_sources = true;
+                                }
+                                HitAction::GameSlider => {
+                                    app.drag = DragTarget::GameSlider;
+                                    app.update_slider_from_x(x);
+                                    start_drag = true;
+                                    out.repaint = true;
+                                }
+                                HitAction::MicSlider => {
+                                    app.drag = DragTarget::MicSlider;
+                                    app.update_slider_from_x(x);
+                                    start_drag = true;
+                                    out.repaint = true;
+                                }
+                                HitAction::ToggleGameMute => {
+                                    app.config.game_audio_enabled = !app.config.game_audio_enabled;
+                                    app.push_audio_atomics();
+                                    let _ = app.config.save();
+                                    out.repaint = true;
+                                }
+                                HitAction::ToggleMicMute => {
+                                    app.toggle_mic_mute(false, &mut out);
+                                }
+                                HitAction::ToggleRec => {
+                                    app.toggle_rec_test(&mut out);
+                                }
+                                HitAction::ToggleLive => {
+                                    app.toggle_live(false, &mut out);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            if start_drag {
+                let _ = SetCapture(hwnd);
+            }
+            out.apply(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let mut was_dragging = false;
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if app.drag != DragTarget::None {
+                            app.drag = DragTarget::None;
+                            let _ = app.config.save();
+                            was_dragging = true;
+                        }
+                    }
+                }
+            });
+            if was_dragging {
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut open_src = false;
+            APP.with(|c| {
+                if let Ok(b) = c.try_borrow() {
+                    if let Some(app) = b.as_ref() {
+                        if matches!(
+                            app.hit_test(x, y),
+                            Some(HitAction::ConfigureSource(_) | HitAction::SelectScene(_))
+                        ) {
+                            open_src = true;
+                        }
+                    }
+                }
+            });
+            if open_src {
+                open_sources_modal(hwnd);
+            }
             LRESULT(0)
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
-            let mut ui = DeferredUi::default();
-            APP_STATE.with(|cell| {
-                if let Ok(mut borrow) = cell.try_borrow_mut() {
-                    if let Some(app) = borrow.as_mut() {
+            let mut out = DeferredAction::default();
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
                         match id {
-                            HOTKEY_LIVE => app.toggle_live_stream(true, &mut ui),
-                            HOTKEY_MIC => app.toggle_mic_mute(true, &mut ui),
+                            HOTKEY_LIVE => app.toggle_live(true, &mut out),
+                            HOTKEY_MIC => app.toggle_mic_mute(true, &mut out),
                             _ => {}
                         }
                     }
                 }
             });
-            ui.apply(hwnd);
+            out.apply(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_TELEMETRY {
-                let mut ui = DeferredUi::default();
-                APP_STATE.with(|cell| {
-                    if let Ok(mut borrow) = cell.try_borrow_mut() {
-                        if let Some(app) = borrow.as_mut() {
-                            app.collect_telemetry_updates(&mut ui);
+                let mut out = DeferredAction::default();
+                APP.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            app.refresh_telemetry(&mut out);
                         }
                     }
                 });
-                ui.apply(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_SIZE => {
-            if wparam.0 == SIZE_MINIMIZED {
-                let mut ui = DeferredUi::default();
-                APP_STATE.with(|cell| {
-                    if let Ok(mut borrow) = cell.try_borrow_mut() {
-                        if let Some(app) = borrow.as_mut() {
-                            if app.config.minimize_to_tray && !app.in_tray {
-                                app.in_tray = true;
-                                ui.hide_to_tray = true;
+                out.apply(hwnd);
+            } else if wparam.0 == TIMER_PREVIEW {
+                let mut paint = false;
+                APP.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            if app.config.preview_enabled && !app.in_tray {
+                                app.update_preview_frame();
+                                paint = true;
                             }
                         }
                     }
                 });
-                ui.apply(hwnd);
+                if paint {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as usize;
+            let mut out = DeferredAction::default();
+            match id {
+                ID_TRAY_SHOW => {
+                    APP.with(|c| {
+                        if let Ok(mut b) = c.try_borrow_mut() {
+                            if let Some(app) = b.as_mut() {
+                                app.in_tray = false;
+                                out.restore_from_tray = true;
+                                out.set_preview_timer = Some(app.config.preview_enabled);
+                                app.refresh_telemetry(&mut out);
+                            }
+                        }
+                    });
+                }
+                ID_TRAY_TOGGLE_LIVE => {
+                    APP.with(|c| {
+                        if let Ok(mut b) = c.try_borrow_mut() {
+                            if let Some(app) = b.as_mut() {
+                                app.toggle_live(false, &mut out);
+                            }
+                        }
+                    });
+                }
+                ID_TRAY_TOGGLE_MIC => {
+                    APP.with(|c| {
+                        if let Ok(mut b) = c.try_borrow_mut() {
+                            if let Some(app) = b.as_mut() {
+                                app.toggle_mic_mute(false, &mut out);
+                            }
+                        }
+                    });
+                }
+                ID_TRAY_QUIT => {
+                    APP.with(|c| {
+                        if let Ok(mut b) = c.try_borrow_mut() {
+                            if let Some(app) = b.as_mut() {
+                                app.quitting = true;
+                            }
+                        }
+                    });
+                    out.destroy_window = true;
+                }
+                _ => {}
+            }
+            out.apply(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED {
+                let mut out = DeferredAction::default();
+                APP.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            if app.config.minimize_to_tray && !app.in_tray {
+                                app.in_tray = true;
+                                out.hide_to_tray = true;
+                            }
+                        }
+                    }
+                });
+                out.apply(hwnd);
             }
             LRESULT(0)
         }
         WM_TRAY_ICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
-                let mut ui = DeferredUi::default();
-                APP_STATE.with(|cell| {
-                    if let Ok(mut borrow) = cell.try_borrow_mut() {
-                        if let Some(app) = borrow.as_mut() {
+                let mut out = DeferredAction::default();
+                APP.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
                             app.in_tray = false;
-                            ui.restore_from_tray = true;
-                            app.collect_telemetry_updates(&mut ui);
+                            out.restore_from_tray = true;
+                            out.set_preview_timer = Some(app.config.preview_enabled);
+                            app.refresh_telemetry(&mut out);
                         }
                     }
                 });
-                ui.apply(hwnd);
+                out.apply(hwnd);
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
             }
             LRESULT(0)
         }
         WM_CLOSE => {
-            let mut ui = DeferredUi::default();
-            APP_STATE.with(|cell| {
-                if let Ok(mut borrow) = cell.try_borrow_mut() {
-                    if let Some(app) = borrow.as_mut() {
-                        app.sync_config_from_ui();
+            let mut out = DeferredAction::default();
+            APP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
                         let _ = app.config.save();
                         if app.config.minimize_to_tray && !app.quitting {
                             app.in_tray = true;
-                            ui.hide_to_tray = true;
+                            out.hide_to_tray = true;
                         } else {
-                            ui.destroy_window = true;
+                            out.destroy_window = true;
                         }
                     } else {
-                        ui.destroy_window = true;
+                        out.destroy_window = true;
                     }
                 }
             });
-            ui.apply(hwnd);
+            out.apply(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_TELEMETRY);
+            let _ = KillTimer(hwnd, TIMER_PREVIEW);
             let _ = UnregisterHotKey(hwnd, HOTKEY_LIVE);
             let _ = UnregisterHotKey(hwnd, HOTKEY_MIC);
-
-            APP_STATE.with(|cell| {
-                if let Some(mut app) = cell.borrow_mut().take() {
-                    app.sync_config_from_ui();
+            APP.with(|c| {
+                if let Some(mut app) = c.borrow_mut().take() {
                     let _ = app.config.save();
                     app.engine.stop();
                     if app.tray_added {
@@ -827,10 +1087,6 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
-            UI_STYLE.with(|cell| {
-                let _ = cell.borrow_mut().take();
-            });
-
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -838,13 +1094,17 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-unsafe fn init_ui(hwnd: HWND) {
+unsafe fn init_studio(hwnd: HWND) {
     let dpi = GetDpiForWindow(hwnd).max(96);
     let s = |px: i32| (px * dpi as i32 + 48) / 96;
 
     let hardware = HardwareInfo::detect();
-    let config = AppConfig::load();
+    let mut config = AppConfig::load();
     let mics = list_microphones();
+    let windows = list_capturable_windows(hwnd);
+    if config.webcam_name.is_none() {
+        config.webcam_name = hardware.webcams.first().cloned();
+    }
 
     let audio_controls = Arc::new(AudioControls::new(
         config.game_audio_enabled,
@@ -854,462 +1114,843 @@ unsafe fn init_ui(hwnd: HWND) {
         config.mic_noise_gate,
     ));
 
-    let f_title = make_font(s(19), FW_BOLD.0 as i32);
-    let f_section = make_font(s(13), FW_SEMIBOLD.0 as i32);
-    let f_body = make_font(s(14), FW_NORMAL.0 as i32);
-    let f_small = make_font(s(12), FW_NORMAL.0 as i32);
-    let f_btn = make_font(s(14), FW_BOLD.0 as i32);
-    let icon_ready = create_dot_icon(0x10, 0xB9, 0x81);
-    let icon_live = create_dot_icon(0xEF, 0x44, 0x44);
-    let icon_test = create_dot_icon(0xF5, 0x9E, 0x0B);
+    let gdi = StudioGdi::new(s);
 
-    // --- Section 1: Destination ---
-    let _ = make_label(hwnd, "Platform", s(30), s(142), s(90), s(22), f_body, 0);
-    let combo_platform = make_combo(hwnd, s(124), s(138), s(386), s(180), ID_COMBO_PLATFORM, f_body);
-    for p in Platform::ALL {
-        combo_add(combo_platform, p.label());
-    }
-    combo_set_sel(combo_platform, config.platform.to_index());
-
-    let _ = make_label(hwnd, "Ingest URL", s(30), s(176), s(90), s(22), f_body, 0);
-    let edit_url = make_edit(
-        hwnd,
-        &config.ingest_url(config.platform),
-        s(124),
-        s(172),
-        s(386),
-        s(24),
-        ID_EDIT_URL,
-        f_body,
-        false,
-    );
-
-    let _ = make_label(hwnd, "Stream Key", s(30), s(210), s(90), s(22), f_body, 0);
-    let edit_key = make_edit(
-        hwnd,
-        &config.get_stream_key(config.platform),
-        s(124),
-        s(206),
-        s(324),
-        s(24),
-        ID_EDIT_KEY,
-        f_body,
-        true,
-    );
-    let btn_show_key = make_owner_btn(
-        hwnd,
-        "Show",
-        s(454),
-        s(205),
-        s(56),
-        s(26),
-        ID_BTN_SHOW_KEY,
-        f_small,
-    );
-
-    // --- Section 2: Zero-Copy Video ---
-    let _ = make_label(hwnd, "Quality", s(30), s(286), s(90), s(22), f_body, 0);
-    let combo_quality = make_combo(hwnd, s(124), s(282), s(386), s(180), ID_COMBO_QUALITY, f_body);
-    for q in QualityPreset::ALL {
-        combo_add(combo_quality, q.label());
-    }
-    combo_set_sel(combo_quality, config.quality.to_index());
-
-    let _ = make_label(hwnd, "Aspect", s(30), s(318), s(90), s(22), f_body, 0);
-    let combo_aspect = make_combo(hwnd, s(124), s(314), s(182), s(140), ID_COMBO_ASPECT, f_body);
-    for a in AspectMode::ALL {
-        combo_add(combo_aspect, a.label());
-    }
-    combo_set_sel(combo_aspect, config.aspect_mode.to_index());
-
-    let _ = make_label(hwnd, "Encoder", s(314), s(318), s(56), s(22), f_body, 0);
-    let combo_encoder = make_combo(hwnd, s(372), s(314), s(138), s(180), ID_COMBO_ENCODER, f_body);
-    for e in EncoderKind::ALL {
-        combo_add(combo_encoder, e.label());
-    }
-    combo_set_sel(combo_encoder, config.encoder.to_index());
-
-    // --- Section 3: Native WASAPI Audio ---
-    let chk_game = make_checkbox(
-        hwnd,
-        "Game Audio",
-        s(30),
-        s(408),
-        s(110),
-        s(22),
-        ID_CHK_GAME_AUDIO,
-        f_body,
-        config.game_audio_enabled,
-    );
-    let slider_game = make_trackbar(
-        hwnd,
-        s(146),
-        s(406),
-        s(200),
-        s(26),
-        ID_SLIDER_GAME,
-        config.game_volume_pct,
-    );
-    let lbl_game_pct = make_label(
-        hwnd,
-        &format!("{}%", config.game_volume_pct),
-        s(350),
-        s(409),
-        s(42),
-        s(20),
-        f_small,
-        ID_LBL_GAME_PCT,
-    );
-
-    let chk_mic = make_checkbox(
-        hwnd,
-        "Microphone",
-        s(30),
-        s(444),
-        s(110),
-        s(22),
-        ID_CHK_MIC_AUDIO,
-        f_body,
-        config.mic_enabled,
-    );
-    let slider_mic = make_trackbar(
-        hwnd,
-        s(146),
-        s(442),
-        s(200),
-        s(26),
-        ID_SLIDER_MIC,
-        config.mic_volume_pct,
-    );
-    let lbl_mic_pct = make_label(
-        hwnd,
-        &format!("{}%", config.mic_volume_pct),
-        s(350),
-        s(445),
-        s(42),
-        s(20),
-        f_small,
-        ID_LBL_MIC_PCT,
-    );
-
-    let _ = make_label(hwnd, "Mic Device", s(30), s(480), s(86), s(22), f_small, 0);
-    let combo_mic_dev = make_combo(hwnd, s(124), s(476), s(270), s(180), ID_COMBO_MIC_DEV, f_small);
-    combo_add(combo_mic_dev, "Default System Microphone");
-    let mut selected_mic = 0usize;
-    for (idx, m) in mics.iter().enumerate() {
-        combo_add(combo_mic_dev, &m.name);
-        if config.mic_device_id.as_deref() == Some(m.id.as_str()) {
-            selected_mic = idx + 1;
-        }
-    }
-    combo_set_sel(combo_mic_dev, selected_mic);
-
-    let chk_noise_gate = make_checkbox(
-        hwnd,
-        "Noise Gate",
-        s(404),
-        s(479),
-        s(106),
-        s(22),
-        ID_CHK_NOISE_GATE,
-        f_small,
-        config.mic_noise_gate,
-    );
-
-    // --- Section 4: Options row ---
-    let chk_tray = make_checkbox(
-        hwnd,
-        "Minimize to Tray",
-        s(26),
-        s(524),
-        s(132),
-        s(22),
-        ID_CHK_TRAY,
-        f_small,
-        config.minimize_to_tray,
-    );
-    let chk_beep = make_checkbox(
-        hwnd,
-        "Hotkey Beep",
-        s(164),
-        s(524),
-        s(108),
-        s(22),
-        ID_CHK_BEEP,
-        f_small,
-        config.beep_on_hotkey,
-    );
-    let chk_cursor = make_checkbox(
-        hwnd,
-        "Show Cursor",
-        s(278),
-        s(524),
-        s(108),
-        s(22),
-        ID_CHK_CURSOR,
-        f_small,
-        config.draw_mouse,
-    );
-    let chk_reconnect = make_checkbox(
-        hwnd,
-        "Auto-Reconnect",
-        s(392),
-        s(524),
-        s(124),
-        s(22),
-        ID_CHK_RECONNECT,
-        f_small,
-        config.auto_reconnect,
-    );
-
-    // --- Action Buttons ---
-    let btn_go_live = make_owner_btn(
-        hwnd,
-        "GO LIVE (F9)",
-        s(16),
-        s(564),
-        s(298),
-        s(42),
-        ID_BTN_GO_LIVE,
-        f_btn,
-    );
-    let btn_test = make_owner_btn(
-        hwnd,
-        "Local Test Clip (No Upload)",
-        s(326),
-        s(564),
-        s(198),
-        s(42),
-        ID_BTN_TEST,
-        f_small,
-    );
-
-    // --- Bottom Status Line ---
-    let initial_status = if hardware.ffmpeg_path.is_some() {
-        "Ready  |  Hotkeys: F9 = Start/Stop Live,  F10 = Mute/Unmute Mic".to_string()
-    } else {
-        "FFmpeg missing — run: winget install Gyan.FFmpeg".to_string()
-    };
-    let lbl_status = make_label(
-        hwnd,
-        &initial_status,
-        s(18),
-        s(614),
-        s(506),
-        s(20),
-        f_small,
-        ID_LBL_STATUS,
-    );
-
-    // Store read-only GDI/style resources first
-    let style_res = UiStyle {
-        brush_bg: CreateSolidBrush(COL_BG),
-        brush_card: CreateSolidBrush(COL_CARD),
-        brush_input: CreateSolidBrush(COL_INPUT),
-        brush_border: CreateSolidBrush(COL_BORDER),
-        font_title: f_title,
-        font_section: f_section,
-        font_body: f_body,
-        font_small: f_small,
-        font_btn: f_btn,
-        icon_ready,
-        icon_live,
-        icon_test,
-        lbl_status,
-        btn_live_active: AtomicBool::new(false),
-        btn_test_active: AtomicBool::new(false),
-    };
-    UI_STYLE.with(|cell| {
-        *cell.borrow_mut() = Some(style_res);
-    });
-
-    // Register global hotkeys (F9 = Live toggle, F10 = Mic mute toggle)
     let _ = RegisterHotKey(hwnd, HOTKEY_LIVE, HOT_KEY_MODIFIERS(0), VK_F9.0 as u32);
     let _ = RegisterHotKey(hwnd, HOTKEY_MIC, HOT_KEY_MODIFIERS(0), VK_F10.0 as u32);
 
-    // Add system tray icon
     let mut nid = NOTIFYICONDATAW::default();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
-    nid.hIcon = icon_ready;
+    nid.hIcon = gdi.icon_ready;
     write_wide_buf(&mut nid.szTip, "StreamFry (READY) | F9=Live F10=Mic");
     let tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
 
     let _ = SetTimer(hwnd, TIMER_TELEMETRY, 250, None);
+    if config.preview_enabled {
+        let _ = SetTimer(hwnd, TIMER_PREVIEW, PREVIEW_INTERVAL_MS, None);
+    }
 
-    let ui = AppUi {
+    let mut app = StudioApp {
         dpi,
-        ctrls: Controls {
-            combo_platform,
-            edit_url,
-            edit_key,
-            btn_show_key,
-            combo_quality,
-            combo_aspect,
-            combo_encoder,
-            chk_game,
-            slider_game,
-            lbl_game_pct,
-            chk_mic,
-            slider_mic,
-            lbl_mic_pct,
-            combo_mic_dev,
-            chk_noise_gate,
-            chk_tray,
-            chk_beep,
-            chk_cursor,
-            chk_reconnect,
-            btn_go_live,
-            btn_test,
-            lbl_status,
-        },
+        gdi,
         config,
         hardware,
+        windows,
         mics,
         audio_controls,
         engine: StreamEngine::new(),
+        preview: PreviewSurface::new(),
         telemetry: StreamTelemetry::default(),
-        key_visible: false,
+        hit_boxes: Vec::new(),
+        hover_action: None,
+        drag: DragTarget::None,
+        game_slider_rc: RECT::default(),
+        mic_slider_rc: RECT::default(),
         in_tray: false,
         tray_added,
         last_tray_state: 0,
-        last_live_label: "GO LIVE (F9)".into(),
-        last_test_label: "Local Test Clip (No Upload)".into(),
-        last_status_label: initial_status,
         quitting: false,
     };
+    app.rebuild_layout_hitboxes();
+    if app.config.preview_enabled {
+        app.update_preview_frame();
+    }
 
-    APP_STATE.with(|cell| {
-        *cell.borrow_mut() = Some(ui);
-    });
+    APP.with(|c| *c.borrow_mut() = Some(app));
 }
 
-unsafe fn handle_command(hwnd: HWND, id: i32, notif: u32) {
-    let mut ui = DeferredUi::default();
-    let mut toggle_mask: Option<(HWND, usize)> = None;
-
-    match id as usize {
-        ID_TRAY_SHOW => {
-            APP_STATE.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(app) = b.as_mut() {
-                        app.in_tray = false;
-                        ui.restore_from_tray = true;
-                        app.collect_telemetry_updates(&mut ui);
-                    }
+unsafe fn open_settings_modal(hwnd: HWND) {
+    let snapshot = APP.with(|c| {
+        c.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|a| (a.config.clone(), a.mics.clone())))
+    });
+    let Some((mut cfg, mics)) = snapshot else {
+        return;
+    };
+    if show_settings_dialog(hwnd, &mut cfg, &mics) {
+        let _ = cfg.save();
+        APP.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(app) = b.as_mut() {
+                    app.config = cfg;
+                    app.push_audio_atomics();
+                    app.update_preview_frame();
                 }
-            });
-            ui.apply(hwnd);
-            return;
-        }
-        ID_TRAY_TOGGLE_LIVE => {
-            APP_STATE.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(app) = b.as_mut() {
-                        app.toggle_live_stream(false, &mut ui);
-                    }
-                }
-            });
-            ui.apply(hwnd);
-            return;
-        }
-        ID_TRAY_TOGGLE_MIC => {
-            APP_STATE.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(app) = b.as_mut() {
-                        app.toggle_mic_mute(false, &mut ui);
-                    }
-                }
-            });
-            ui.apply(hwnd);
-            return;
-        }
-        ID_TRAY_QUIT => {
-            APP_STATE.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(app) = b.as_mut() {
-                        app.quitting = true;
-                    }
-                }
-            });
-            let _ = DestroyWindow(hwnd);
-            return;
-        }
-        _ => {}
+            }
+        });
+        let _ = InvalidateRect(hwnd, None, false);
     }
+}
 
-    APP_STATE.with(|cell| {
-        let Ok(mut borrow) = cell.try_borrow_mut() else {
+unsafe fn open_sources_modal(hwnd: HWND) {
+    let snapshot = APP.with(|c| {
+        c.try_borrow().ok().and_then(|b| {
+            b.as_ref()
+                .map(|a| (a.config.clone(), a.hardware.clone(), a.windows.clone()))
+        })
+    });
+    let Some((mut cfg, hw, mut wins)) = snapshot else {
+        return;
+    };
+    if show_sources_dialog(hwnd, &mut cfg, &hw, &mut wins) {
+        let _ = cfg.save();
+        APP.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(app) = b.as_mut() {
+                    app.config = cfg;
+                    app.windows = wins;
+                    app.update_preview_frame();
+                }
+            }
+        });
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe fn paint_studio(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let screen_dc = BeginPaint(hwnd, &mut ps);
+    let mut cli = RECT::default();
+    let _ = GetClientRect(hwnd, &mut cli);
+    let cw = (cli.right - cli.left).max(1);
+    let ch = (cli.bottom - cli.top).max(1);
+
+    // Double-buffered offscreen DC -> ZERO flicker
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mem_bmp = CreateCompatibleBitmap(screen_dc, cw, ch);
+    let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
+
+    APP.with(|c| {
+        let Ok(b) = c.try_borrow() else {
             return;
         };
-        let Some(app) = borrow.as_mut() else {
+        let Some(app) = b.as_ref() else {
             return;
         };
+        let s = |px: i32| app.s(px);
 
-        match id {
-            ID_COMBO_PLATFORM if notif == CBN_SELCHANGE => {
-                let prev = app.config.platform;
-                let url = get_window_text(app.ctrls.edit_url);
-                let key = get_window_text(app.ctrls.edit_key);
-                app.config.set_ingest_url(prev, url);
-                app.config.set_stream_key(prev, &key);
+        // 1. Base studio chrome fill (#17242D)
+        fill_solid(mem_dc, cli, COL_CHROME);
 
-                let idx = combo_get_sel(app.ctrls.combo_platform);
-                app.load_platform_fields(Platform::from_index(idx), &mut ui);
-                let _ = app.config.save();
+        // 2. Top Toolbar (y: 0..42)
+        draw_hline(mem_dc, 0, cw, s(42), COL_BORDER);
+        // Mint brand mark + title
+        draw_circle(mem_dc, s(22), s(21), s(7), COL_MINT, COL_MINT);
+        draw_text(
+            mem_dc,
+            "StreamFry",
+            RECT { left: s(36), top: s(8), right: s(150), bottom: s(34) },
+            app.gdi.font_brand,
+            COL_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        // Hardware & Quality summary chip
+        let hw_badge = format!(
+            "{}  ·  {}  ·  {}",
+            app.hardware.gpu_name,
+            app.config.quality.dimensions().1.to_string() + "p" + &app.config.quality.fps().to_string(),
+            app.hardware.resolve_encoder(app.config.encoder).label()
+        );
+        draw_text(
+            mem_dc,
+            &hw_badge,
+            RECT { left: s(142), top: s(10), right: s(710), bottom: s(34) },
+            app.gdi.font_small,
+            COL_MUTED,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // Right toolbar pill switches (Streamlabs top-right look)
+        draw_toggle_pill(
+            mem_dc,
+            s(740),
+            s(12),
+            s(106),
+            s(20),
+            "Preview",
+            app.config.preview_enabled,
+            app.gdi.font_small,
+            s,
+        );
+        draw_toggle_pill(
+            mem_dc,
+            s(858),
+            s(12),
+            s(86),
+            s(20),
+            "Tray",
+            app.config.minimize_to_tray,
+            app.gdi.font_small,
+            s,
+        );
+        // Settings button
+        let set_bg = if app.hover_action == Some(HitAction::OpenSettings) {
+            COL_ROW_SEL
+        } else {
+            COL_ROW_HOV
+        };
+        draw_round_rect(
+            mem_dc,
+            RECT { left: s(956), top: s(9), right: s(1030), bottom: s(34) },
+            s(6),
+            set_bg,
+            COL_BORDER,
+        );
+        draw_text(
+            mem_dc,
+            "Settings",
+            RECT { left: s(956), top: s(9), right: s(1030), bottom: s(34) },
+            app.gdi.font_small,
+            COL_TEXT,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // 3. Wide Cinema Preview Well (y: 48..326)
+        let well_rc = RECT {
+            left: s(14),
+            top: s(48),
+            right: s(CLIENT_W - 14),
+            bottom: s(326),
+        };
+        fill_solid(mem_dc, well_rc, COL_WELL);
+
+        // Exact 16:9 black canvas centered inside the well (480x270)
+        let canvas_rc = RECT {
+            left: s(282),
+            top: s(52),
+            right: s(762),
+            bottom: s(322),
+        };
+        fill_solid(mem_dc, canvas_rc, COL_CANVAS);
+
+        if app.config.preview_enabled {
+            if let Some(ref surf) = app.preview {
+                surf.blit_to(mem_dc, canvas_rc);
             }
-            ID_BTN_SHOW_KEY => {
-                app.key_visible = !app.key_visible;
-                let mask_char = if app.key_visible { 0usize } else { '•' as usize };
-                toggle_mask = Some((app.ctrls.edit_key, mask_char));
-                ui.set_texts.push((
-                    app.ctrls.btn_show_key,
-                    if app.key_visible { "Hide" } else { "Show" }.to_string(),
-                ));
-                ui.repaint_hwnds.push(app.ctrls.edit_key);
-                ui.repaint_hwnds.push(app.ctrls.btn_show_key);
-            }
-            ID_CHK_GAME_AUDIO
-            | ID_CHK_MIC_AUDIO
-            | ID_CHK_NOISE_GATE
-            | ID_CHK_TRAY
-            | ID_CHK_BEEP
-            | ID_CHK_CURSOR
-            | ID_CHK_RECONNECT => {
-                app.sync_config_from_ui();
-                let _ = app.config.save();
-            }
-            ID_COMBO_QUALITY | ID_COMBO_ASPECT | ID_COMBO_ENCODER | ID_COMBO_MIC_DEV
-                if notif == CBN_SELCHANGE =>
-            {
-                app.sync_config_from_ui();
-                let _ = app.config.save();
-            }
-            ID_BTN_GO_LIVE => {
-                app.toggle_live_stream(false, &mut ui);
-            }
-            ID_BTN_TEST => {
-                app.toggle_local_test(&mut ui);
-            }
-            _ => {}
+        } else {
+            draw_text(
+                mem_dc,
+                "Preview Paused  —  0% GPU / CPU Preview Load",
+                canvas_rc,
+                app.gdi.font_body,
+                COL_MUTED,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
         }
+
+        // Subtle Streamlabs grab handle pill under preview
+        draw_round_rect(
+            mem_dc,
+            RECT { left: s(508), top: s(332), right: s(536), bottom: s(336) },
+            s(2),
+            COL_MUTED,
+            COL_MUTED,
+        );
+
+        // 4. Mini Feed / Stream Telemetry Strip (y: 342..404)
+        draw_text(
+            mem_dc,
+            "Stream Feed",
+            RECT { left: s(16), top: s(342), right: s(180), bottom: s(362) },
+            app.gdi.font_heading,
+            COL_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        // Right side status indicator badge
+        let (badge_col, badge_txt) = match &app.telemetry.state {
+            StreamState::Live => (COL_RED, "● LIVE"),
+            StreamState::Testing => (COL_AMBER, "● RECORDING TEST"),
+            StreamState::Starting => (COL_AMBER, "● CONNECTING"),
+            StreamState::Reconnecting => (COL_AMBER, "● RECONNECTING"),
+            StreamState::Error(_) => (COL_RED, "● ERROR"),
+            StreamState::Idle => (COL_MINT, "● READY"),
+        };
+        draw_text(
+            mem_dc,
+            badge_txt,
+            RECT { left: s(820), top: s(342), right: s(1028), bottom: s(362) },
+            app.gdi.font_micro,
+            badge_col,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let feed_rc = RECT {
+            left: s(14),
+            top: s(366),
+            right: s(CLIENT_W - 14),
+            bottom: s(398),
+        };
+        draw_round_rect(mem_dc, feed_rc, s(4), COL_WELL, COL_BORDER);
+        let feed_text = if matches!(
+            app.telemetry.state,
+            StreamState::Live | StreamState::Testing
+        ) {
+            format!(
+                "{}   |   Time: {}   |   {:.1} fps   |   {:.0} kbps   |   Dropped: {}   |   RAM: {:.1} MB",
+                app.telemetry.last_message,
+                format_uptime(app.telemetry.elapsed_secs),
+                app.telemetry.fps,
+                app.telemetry.bitrate_kbps,
+                app.telemetry.dropped_frames,
+                app.telemetry.total_ram_mb
+            )
+        } else if matches!(app.telemetry.state, StreamState::Error(_)) {
+            app.telemetry.last_message.clone()
+        } else {
+            format!(
+                "Ready to stream to {}   ·   Press F9 to Go Live, F10 to Mute Mic   ·   RAM: {:.1} MB",
+                app.config.platform.label(),
+                app.telemetry.total_ram_mb
+            )
+        };
+        draw_text(
+            mem_dc,
+            &feed_text,
+            feed_rc,
+            app.gdi.font_small,
+            if matches!(app.telemetry.state, StreamState::Live) {
+                COL_TEXT
+            } else {
+                COL_MUTED
+            },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // Grab handle pill under Stream Feed
+        draw_round_rect(
+            mem_dc,
+            RECT { left: s(508), top: s(404), right: s(536), bottom: s(408) },
+            s(2),
+            COL_MUTED,
+            COL_MUTED,
+        );
+
+        // 5. Three-Column Studio Dock: Scenes | Sources | Mixer (y: 414..574)
+        // --- Column 1: Scenes ---
+        draw_text(
+            mem_dc,
+            "v  Scenes",
+            RECT { left: s(16), top: s(415), right: s(86), bottom: s(437) },
+            app.gdi.font_heading,
+            COL_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_plus_badge(mem_dc, s(95), s(426), s(8), app.gdi.font_micro);
+
+        let scenes_box = RECT { left: s(14), top: s(440), right: s(342), bottom: s(572) };
+        draw_round_rect(mem_dc, scenes_box, s(5), COL_WELL, COL_BORDER);
+
+        for (i, scene) in ScenePreset::ALL.iter().enumerate() {
+            let y0 = s(442 + i as i32 * 31);
+            let row_rc = RECT { left: s(16), top: y0, right: s(340), bottom: y0 + s(30) };
+            let selected = app.config.active_scene == *scene;
+            let hovered = app.hover_action == Some(HitAction::SelectScene(i));
+            if selected {
+                fill_solid(mem_dc, row_rc, COL_ROW_SEL);
+            } else if hovered {
+                fill_solid(mem_dc, row_rc, COL_ROW_HOV);
+            }
+            let text_rc = RECT { left: s(28), top: y0, right: s(332), bottom: y0 + s(30) };
+            draw_text(
+                mem_dc,
+                scene.label(),
+                text_rc,
+                if selected { app.gdi.font_bold } else { app.gdi.font_body },
+                if selected { COL_TEXT } else { COL_MUTED },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        // --- Column 2: Sources ---
+        draw_text(
+            mem_dc,
+            "Sources",
+            RECT { left: s(358), top: s(415), right: s(426), bottom: s(437) },
+            app.gdi.font_heading,
+            COL_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_plus_badge(mem_dc, s(437), s(426), s(8), app.gdi.font_micro);
+        draw_text(
+            mem_dc,
+            "Refresh",
+            RECT { left: s(632), top: s(416), right: s(684), bottom: s(436) },
+            app.gdi.font_micro,
+            if app.hover_action == Some(HitAction::RefreshSources) {
+                COL_MINT
+            } else {
+                COL_MUTED
+            },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let sources_box = RECT { left: s(356), top: s(440), right: s(684), bottom: s(572) };
+        draw_round_rect(mem_dc, sources_box, s(5), COL_WELL, COL_BORDER);
+
+        let disp_name = app.hardware.display_by_index(app.config.display_index).name;
+        let win_name = app
+            .config
+            .window_title
+            .clone()
+            .unwrap_or_else(|| "Click to choose window".into());
+        let cam_name = app
+            .config
+            .webcam_name
+            .clone()
+            .unwrap_or_else(|| "No webcam".into());
+        let png_name = app
+            .config
+            .image_overlay_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "Browse PNG...".into());
+
+        let source_rows = [
+            (
+                app.config.capture_mode == CaptureMode::Display,
+                "Display Capture",
+                disp_name,
+            ),
+            (
+                app.config.capture_mode == CaptureMode::Window,
+                "Window Capture",
+                win_name,
+            ),
+            (app.config.webcam_enabled, "Webcam PiP", cam_name),
+            (app.config.image_overlay_enabled, "PNG Overlay", png_name),
+        ];
+
+        for (i, (active, title, sub)) in source_rows.iter().enumerate() {
+            let y0 = s(442 + i as i32 * 31);
+            let row_rc = RECT { left: s(358), top: y0, right: s(682), bottom: y0 + s(30) };
+            let hovered = matches!(
+                app.hover_action,
+                Some(HitAction::ToggleSource(k) | HitAction::ConfigureSource(k)) if k == i
+            );
+            if hovered {
+                fill_solid(mem_dc, row_rc, COL_ROW_HOV);
+            } else if *active && i < 2 {
+                fill_solid(mem_dc, row_rc, COL_ROW_SEL);
+            }
+
+            // Eye / active dot on left
+            let dot_col = if *active { COL_MINT } else { COL_SLIDER_TRK };
+            draw_circle(mem_dc, s(375), y0 + s(15), s(4), dot_col, dot_col);
+
+            // Title + subtle right detail
+            draw_text(
+                mem_dc,
+                title,
+                RECT { left: s(390), top: y0, right: s(522), bottom: y0 + s(30) },
+                if *active { app.gdi.font_body } else { app.gdi.font_small },
+                if *active { COL_TEXT } else { COL_MUTED },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            draw_text(
+                mem_dc,
+                sub,
+                RECT { left: s(524), top: y0, right: s(674), bottom: y0 + s(30) },
+                app.gdi.font_micro,
+                COL_MUTED,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        // --- Column 3: Mixer (Streamlabs-style mint sliders + segmented dB meters!) ---
+        draw_text(
+            mem_dc,
+            "Mixer",
+            RECT { left: s(700), top: s(415), right: s(820), bottom: s(437) },
+            app.gdi.font_heading,
+            COL_TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text(
+            mem_dc,
+            "Config",
+            RECT { left: s(980), top: s(416), right: s(1028), bottom: s(436) },
+            app.gdi.font_micro,
+            COL_MUTED,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let mixer_box = RECT { left: s(698), top: s(440), right: s(1030), bottom: s(572) };
+        draw_round_rect(mem_dc, mixer_box, s(5), COL_WELL, COL_BORDER);
+
+        draw_mixer_channel(
+            mem_dc,
+            s(716),
+            s(450),
+            s(1014),
+            "Game Audio (Desktop)",
+            app.config.game_audio_enabled,
+            app.config.game_volume_pct,
+            app.audio_controls.game_peak(),
+            app.game_slider_rc,
+            &app.gdi,
+            s,
+        );
+
+        draw_mixer_channel(
+            mem_dc,
+            s(716),
+            s(510),
+            s(1014),
+            if app.config.mic_noise_gate {
+                "Microphone  (Gate)"
+            } else {
+                "Microphone"
+            },
+            app.config.mic_enabled,
+            app.config.mic_volume_pct,
+            app.audio_controls.mic_peak(),
+            app.mic_slider_rc,
+            &app.gdi,
+            s,
+        );
+
+        // 6. Bottom Action Bar (y: 582..636) — exact Streamlabs footer!
+        draw_hline(mem_dc, 0, cw, s(582), COL_BORDER);
+
+        // Subtle purple platform pill on bottom-left (echoes Streamlabs bottom-left chip)
+        let plat_rc = RECT { left: s(16), top: s(594), right: s(196), bottom: s(624) };
+        draw_round_rect(mem_dc, plat_rc, s(6), COL_PILL_BG, COL_BORDER);
+        draw_text(
+            mem_dc,
+            app.config.platform.label(),
+            plat_rc,
+            app.gdi.font_micro,
+            COL_TEXT,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // Compact live telemetry & hotkeys next to pill
+        let foot_info = format!(
+            "RAM: {:.1} MB   ·   F9 Go Live   ·   F10 Mute Mic",
+            app.telemetry.total_ram_mb
+        );
+        draw_text(
+            mem_dc,
+            &foot_info,
+            RECT { left: s(210), top: s(594), right: s(660), bottom: s(624) },
+            app.gdi.font_small,
+            COL_MUTED,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Right footer: "Test Clip" label + circular REC button + circular Settings + Mint Go Live!
+        let is_testing = matches!(app.telemetry.state, StreamState::Testing);
+        let is_live = app.engine.is_active() && !is_testing;
+
+        draw_text(
+            mem_dc,
+            if is_testing { "Recording MP4" } else { "Test Clip" },
+            RECT { left: s(680), top: s(594), right: s(780), bottom: s(624) },
+            app.gdi.font_small,
+            if is_testing { COL_AMBER } else { COL_MUTED },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Circular REC button (exact Streamlabs look)
+        let rec_cx = s(807);
+        let rec_cy = s(609);
+        let rec_r = s(16);
+        let rec_bg = if is_testing { COL_RED } else { COLORREF(0x002B_324E) };
+        let rec_ring = if is_testing { COL_TEXT } else { COL_RED };
+        draw_circle(mem_dc, rec_cx, rec_cy, rec_r, rec_bg, rec_ring);
+        draw_text(
+            mem_dc,
+            if is_testing { "STOP" } else { "REC" },
+            RECT {
+                left: rec_cx - rec_r,
+                top: rec_cy - rec_r,
+                right: rec_cx + rec_r,
+                bottom: rec_cy + rec_r,
+            },
+            app.gdi.font_micro,
+            if is_testing { COL_TEXT } else { COL_RED },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Circular Settings button
+        let cfg_cx = s(856);
+        let cfg_cy = s(609);
+        draw_circle(
+            mem_dc,
+            cfg_cx,
+            cfg_cy,
+            s(16),
+            if app.hover_action == Some(HitAction::OpenSettings) {
+                COL_ROW_SEL
+            } else {
+                COL_ROW_HOV
+            },
+            COL_BORDER,
+        );
+        draw_text(
+            mem_dc,
+            "CFG",
+            RECT {
+                left: cfg_cx - s(16),
+                top: cfg_cy - s(16),
+                right: cfg_cx + s(16),
+                bottom: cfg_cy + s(16),
+            },
+            app.gdi.font_micro,
+            COL_TEXT,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Iconic Mint-Teal "Go Live" button (turns red "End Stream" when live!)
+        let live_rc = RECT { left: s(886), top: s(592), right: s(1028), bottom: s(626) };
+        let (btn_bg, btn_fg, btn_lbl) = if is_live {
+            (COL_RED, COL_TEXT, "End Stream")
+        } else {
+            (COL_MINT, COL_MINT_TEXT, "Go Live")
+        };
+        draw_round_rect(mem_dc, live_rc, s(6), btn_bg, btn_bg);
+        draw_text(
+            mem_dc,
+            btn_lbl,
+            live_rc,
+            app.gdi.font_bold,
+            btn_fg,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
     });
 
-    if let Some((edit_key, mask_char)) = toggle_mask {
-        let _ = SendMessageW(edit_key, EM_SETPASSWORDCHAR, WPARAM(mask_char), LPARAM(0));
+    let _ = BitBlt(screen_dc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
+    let _ = SelectObject(mem_dc, old_bmp);
+    let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+    let _ = DeleteDC(mem_dc);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_mixer_channel(
+    hdc: HDC,
+    left: i32,
+    top: i32,
+    right: i32,
+    name: &str,
+    enabled: bool,
+    volume_pct: u32,
+    peak: f32,
+    slider_rc: RECT,
+    gdi: &StudioGdi,
+    s: impl Fn(i32) -> i32,
+) {
+    // Channel label (left) + dB value (right)
+    draw_text(
+        hdc,
+        name,
+        RECT { left, top, right: right - s(64), bottom: top + s(18) },
+        gdi.font_small,
+        if enabled { COL_TEXT } else { COL_MUTED },
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let db_str = format_db(enabled, volume_pct);
+    draw_text(
+        hdc,
+        &db_str,
+        RECT { left: right - s(64), top, right, bottom: top + s(18) },
+        gdi.font_micro,
+        COL_MUTED,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    // Segmented 3-zone dB peak meter bar (exact Streamlabs look)
+    let m_top = top + s(21);
+    let m_bot = m_top + s(5);
+    let m_w = (right - left).max(10);
+    let g_end = left + (m_w * 65) / 100;
+    let y_end = left + (m_w * 86) / 100;
+
+    fill_solid(hdc, RECT { left, top: m_top, right: g_end, bottom: m_bot }, COL_M_G_DIM);
+    fill_solid(hdc, RECT { left: g_end + 1, top: m_top, right: y_end, bottom: m_bot }, COL_M_Y_DIM);
+    fill_solid(hdc, RECT { left: y_end + 1, top: m_top, right, bottom: m_bot }, COL_M_R_DIM);
+
+    let lvl = if enabled { peak.clamp(0.0, 1.0) } else { 0.0 };
+    let lit_x = left + (m_w as f32 * lvl) as i32;
+    if lit_x > left {
+        fill_solid(
+            hdc,
+            RECT { left, top: m_top, right: lit_x.min(g_end), bottom: m_bot },
+            COL_M_G_ON,
+        );
+        if lit_x > g_end + 1 {
+            fill_solid(
+                hdc,
+                RECT { left: g_end + 1, top: m_top, right: lit_x.min(y_end), bottom: m_bot },
+                COL_M_Y_ON,
+            );
+        }
+        if lit_x > y_end + 1 {
+            fill_solid(
+                hdc,
+                RECT { left: y_end + 1, top: m_top, right: lit_x.min(right), bottom: m_bot },
+                COL_M_R_ON,
+            );
+        }
     }
-    ui.apply(hwnd);
+
+    // Custom mint-teal slider bar + circular white thumb
+    let cy = (slider_rc.top + slider_rc.bottom) / 2;
+    let trk_h = s(3).max(2);
+    let frac = if enabled {
+        (volume_pct.min(200) as f32) / 200.0
+    } else {
+        0.0
+    };
+    let thumb_x = slider_rc.left + ((slider_rc.right - slider_rc.left) as f32 * frac) as i32;
+
+    draw_round_rect(
+        hdc,
+        RECT {
+            left: slider_rc.left,
+            top: cy - trk_h / 2,
+            right: slider_rc.right,
+            bottom: cy + trk_h / 2 + 1,
+        },
+        s(2),
+        COL_SLIDER_TRK,
+        COL_SLIDER_TRK,
+    );
+    if thumb_x > slider_rc.left {
+        draw_round_rect(
+            hdc,
+            RECT {
+                left: slider_rc.left,
+                top: cy - trk_h / 2,
+                right: thumb_x,
+                bottom: cy + trk_h / 2 + 1,
+            },
+            s(2),
+            COL_MINT,
+            COL_MINT,
+        );
+    }
+    draw_circle(hdc, thumb_x, cy, s(6), COL_TEXT, COL_TEXT);
+
+    // Mute button on right of slider
+    let mute_rc = RECT {
+        left: slider_rc.right + s(8),
+        top: cy - s(10),
+        right,
+        bottom: cy + s(10),
+    };
+    draw_round_rect(
+        hdc,
+        mute_rc,
+        s(4),
+        if enabled { COL_ROW_HOV } else { COLORREF(0x0024_244C) },
+        if enabled { COL_BORDER } else { COL_RED },
+    );
+    draw_text(
+        hdc,
+        if enabled { "ON" } else { "MUTE" },
+        mute_rc,
+        gdi.font_micro,
+        if enabled { COL_MINT } else { COL_RED },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_toggle_pill(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    on: bool,
+    font: HFONT,
+    s: impl Fn(i32) -> i32,
+) {
+    let pill_w = s(36);
+    let lbl_rc = RECT {
+        left: x,
+        top: y,
+        right: x + w - pill_w - s(6),
+        bottom: y + h,
+    };
+    draw_text(
+        hdc,
+        label,
+        lbl_rc,
+        font,
+        if on { COL_TEXT } else { COL_MUTED },
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+    let px = x + w - pill_w;
+    let pill_rc = RECT {
+        left: px,
+        top: y + s(1),
+        right: px + pill_w,
+        bottom: y + h - s(1),
+    };
+    draw_round_rect(
+        hdc,
+        pill_rc,
+        h / 2,
+        if on { COL_MINT } else { COL_TOGGLE_OFF },
+        if on { COL_MINT } else { COL_BORDER },
+    );
+    let knob_r = (h - s(6)) / 2;
+    let kx = if on {
+        pill_rc.right - knob_r - s(3)
+    } else {
+        pill_rc.left + knob_r + s(3)
+    };
+    let ky = (pill_rc.top + pill_rc.bottom) / 2;
+    let knob_col = if on { COL_MINT_TEXT } else { COL_TEXT };
+    draw_circle(hdc, kx, ky, knob_r.max(4), knob_col, knob_col);
+}
+
+unsafe fn draw_plus_badge(hdc: HDC, cx: i32, cy: i32, r: i32, font: HFONT) {
+    draw_circle(hdc, cx, cy, r, COL_ROW_SEL, COL_MUTED);
+    draw_text(
+        hdc,
+        "+",
+        RECT {
+            left: cx - r,
+            top: cy - r - 1,
+            right: cx + r,
+            bottom: cy + r,
+        },
+        font,
+        COL_TEXT,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+}
+
+fn format_db(enabled: bool, pct: u32) -> String {
+    if !enabled || pct == 0 {
+        return "-Inf dB".into();
+    }
+    let db = 20.0 * (pct as f32 / 100.0).log10();
+    if db.abs() < 0.05 {
+        "0.0 dB".into()
+    } else if db > 0.0 {
+        format!("+{db:.1} dB")
+    } else {
+        format!("{db:.1} dB")
+    }
 }
 
 unsafe fn update_tray_icon(hwnd: HWND, tip: &str, icon_state: Option<u8>) {
-    UI_STYLE.with(|cell| {
-        let Ok(borrow) = cell.try_borrow() else {
+    APP.with(|c| {
+        let Ok(b) = c.try_borrow() else {
             return;
         };
-        let Some(st) = borrow.as_ref() else {
+        let Some(app) = b.as_ref() else {
             return;
         };
         let mut nid = NOTIFYICONDATAW::default();
@@ -1324,9 +1965,9 @@ unsafe fn update_tray_icon(hwnd: HWND, tip: &str, icon_state: Option<u8>) {
             };
         if let Some(code) = icon_state {
             nid.hIcon = match code {
-                1 | 3 => st.icon_live,
-                2 => st.icon_test,
-                _ => st.icon_ready,
+                1 | 3 => app.gdi.icon_live,
+                2 => app.gdi.icon_test,
+                _ => app.gdi.icon_ready,
             };
         }
         write_wide_buf(&mut nid.szTip, tip);
@@ -1334,271 +1975,18 @@ unsafe fn update_tray_icon(hwnd: HWND, tip: &str, icon_state: Option<u8>) {
     });
 }
 
-unsafe fn paint_window(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
-
-    UI_STYLE.with(|style_cell| {
-        let Ok(style_b) = style_cell.try_borrow() else {
-            return;
-        };
-        let Some(st) = style_b.as_ref() else {
-            return;
-        };
-
-        // Always fill background cleanly
-        FillRect(hdc, &ps.rcPaint, st.brush_bg);
-
-        APP_STATE.with(|app_cell| {
-            let Ok(app_b) = app_cell.try_borrow() else {
-                return;
-            };
-            let Some(app) = app_b.as_ref() else {
-                return;
-            };
-            let s = |px: i32| app.s(px);
-
-            let cards = [
-                (s(16), s(14), s(524), s(98), None),
-                (s(16), s(110), s(524), s(246), Some("STREAM DESTINATION")),
-                (s(16), s(256), s(524), s(354), Some("ZERO-COPY GPU VIDEO")),
-                (s(16), s(364), s(524), s(512), Some("NATIVE WASAPI AUDIO MIXER")),
-                (s(16), s(518), s(524), s(554), None),
-            ];
-
-            let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-            let old_brush = SelectObject(hdc, HGDIOBJ(st.brush_card.0));
-            let radius = s(8);
-
-            for (l, t, r, b, title) in cards {
-                let _ = RoundRect(hdc, l, t, r, b, radius, radius);
-                if let Some(lbl) = title {
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COL_MUTED);
-                    let _ = SelectObject(hdc, HGDIOBJ(st.font_section.0));
-                    let mut rc = RECT {
-                        left: l + s(14),
-                        top: t + s(8),
-                        right: r - s(14),
-                        bottom: t + s(26),
-                    };
-                    let mut wide = to_wide(lbl);
-                    DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE);
-                }
-            }
-
-            // Header title & hardware summary
-            SetBkMode(hdc, TRANSPARENT);
-            let _ = SelectObject(hdc, HGDIOBJ(st.font_title.0));
-            SetTextColor(hdc, COL_TEXT);
-            let mut rc_title = RECT {
-                left: s(30),
-                top: s(22),
-                right: s(320),
-                bottom: s(48),
-            };
-            let mut w_title = to_wide("StreamFry");
-            DrawTextW(hdc, &mut w_title, &mut rc_title, DT_LEFT | DT_SINGLELINE);
-
-            let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
-            SetTextColor(hdc, COL_MUTED);
-            let mut rc_hw = RECT {
-                left: s(30),
-                top: s(48),
-                right: s(400),
-                bottom: s(68),
-            };
-            let mut w_hw = to_wide(&app.hardware.summary_line());
-            DrawTextW(
-                hdc,
-                &mut w_hw,
-                &mut rc_hw,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-
-            // Status Pill
-            let (pill_col, pill_txt) = match &app.telemetry.state {
-                StreamState::Live => (COL_RED, "● LIVE"),
-                StreamState::Testing => (COL_AMBER, "● LOCAL TEST"),
-                StreamState::Starting => (COL_AMBER, "● STARTING"),
-                StreamState::Reconnecting => (COL_AMBER, "● RECONNECTING"),
-                StreamState::Error(_) => (COL_RED, "● ERROR"),
-                StreamState::Idle => (COL_GREEN, "● READY"),
-            };
-            let pill_brush = CreateSolidBrush(pill_col);
-            let pill_pen = CreatePen(PS_SOLID, 1, pill_col);
-            let _ = SelectObject(hdc, HGDIOBJ(pill_brush.0));
-            let _ = SelectObject(hdc, HGDIOBJ(pill_pen.0));
-            let _ = RoundRect(hdc, s(404), s(24), s(512), s(48), s(12), s(12));
-            let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
-            SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-            let mut rc_pill = RECT {
-                left: s(404),
-                top: s(24),
-                right: s(512),
-                bottom: s(48),
-            };
-            let mut w_pill = to_wide(pill_txt);
-            DrawTextW(
-                hdc,
-                &mut w_pill,
-                &mut rc_pill,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            let _ = SelectObject(hdc, old_brush);
-            let _ = SelectObject(hdc, old_pen);
-            let _ = DeleteObject(HGDIOBJ(pill_brush.0));
-            let _ = DeleteObject(HGDIOBJ(pill_pen.0));
-            let _ = DeleteObject(HGDIOBJ(pen.0));
-
-            // Live stats bar inside header
-            let stats_line = format!(
-                "Time: {}    |    {:.1} fps    |    {:.0} kbps    |    Drop: {}    |    RAM: {:.1} MB",
-                format_uptime(app.telemetry.elapsed_secs),
-                app.telemetry.fps,
-                app.telemetry.bitrate_kbps,
-                app.telemetry.dropped_frames,
-                app.telemetry.total_ram_mb
-            );
-            let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
-            SetTextColor(hdc, COL_TEXT);
-            let mut rc_stats = RECT {
-                left: s(30),
-                top: s(72),
-                right: s(512),
-                bottom: s(92),
-            };
-            let mut w_stats = to_wide(&stats_line);
-            DrawTextW(hdc, &mut w_stats, &mut rc_stats, DT_LEFT | DT_SINGLELINE);
-
-            // Audio level meters
-            draw_meter(
-                hdc,
-                app.game_meter_rect(),
-                app.audio_controls.game_peak(),
-                st.brush_input,
-                st.brush_border,
-            );
-            draw_meter(
-                hdc,
-                app.mic_meter_rect(),
-                app.audio_controls.mic_peak(),
-                st.brush_input,
-                st.brush_border,
-            );
-        });
-    });
-
-    let _ = EndPaint(hwnd, &ps);
-}
-
-unsafe fn draw_meter(
-    hdc: HDC,
-    rc: RECT,
-    level: f32,
-    bg_brush: HBRUSH,
-    border_brush: HBRUSH,
-) {
-    FillRect(hdc, &rc, bg_brush);
-    let clamped = level.clamp(0.0, 1.0);
-    let width = ((rc.right - rc.left - 2) as f32 * clamped) as i32;
-    if width > 0 {
-        let col = if clamped > 0.88 {
-            COL_RED
-        } else if clamped > 0.65 {
-            COL_AMBER
-        } else {
-            COL_GREEN
-        };
-        let fill_brush = CreateSolidBrush(col);
-        let fill_rc = RECT {
-            left: rc.left + 1,
-            top: rc.top + 1,
-            right: (rc.left + 1 + width).min(rc.right - 1),
-            bottom: rc.bottom - 1,
-        };
-        FillRect(hdc, &fill_rc, fill_brush);
-        let _ = DeleteObject(HGDIOBJ(fill_brush.0));
-    }
-    FrameRect(hdc, &rc, border_brush);
-}
-
-unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
-    let id = dis.CtlID as i32;
-    let hdc = dis.hDC;
-    let rc = dis.rcItem;
-
-    UI_STYLE.with(|cell| {
-        let Ok(borrow) = cell.try_borrow() else {
-            return;
-        };
-        let Some(st) = borrow.as_ref() else {
-            return;
-        };
-
-        let bg_col = match id {
-            ID_BTN_GO_LIVE => {
-                if st.btn_live_active.load(Ordering::Relaxed) {
-                    COL_RED
-                } else {
-                    COL_BLUE
-                }
-            }
-            ID_BTN_TEST => {
-                if st.btn_test_active.load(Ordering::Relaxed) {
-                    COL_AMBER
-                } else {
-                    COL_BTN_SEC
-                }
-            }
-            _ => COL_BTN_SEC,
-        };
-
-        let fill = CreateSolidBrush(bg_col);
-        let pen = CreatePen(PS_SOLID, 1, COL_BORDER);
-        let old_b = SelectObject(hdc, HGDIOBJ(fill.0));
-        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
-        let _ = SelectObject(hdc, old_b);
-        let _ = SelectObject(hdc, old_p);
-        let _ = DeleteObject(HGDIOBJ(fill.0));
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-
-        let label = get_window_text(dis.hwndItem);
-        let font = if id == ID_BTN_GO_LIVE {
-            st.font_btn
-        } else {
-            st.font_small
-        };
-        let _ = SelectObject(hdc, HGDIOBJ(font.0));
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-        let mut draw_rc = rc;
-        let mut wide = to_wide(&label);
-        DrawTextW(
-            hdc,
-            &mut wide,
-            &mut draw_rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-    });
-}
-
 unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-
-    let (is_live, mic_on) = APP_STATE.with(|c| {
+    let (is_live, mic_on) = APP.with(|c| {
         c.try_borrow()
             .ok()
             .and_then(|b| b.as_ref().map(|a| (a.engine.is_active(), a.config.mic_enabled)))
             .unwrap_or((false, true))
     });
-
     let live_txt = to_wide(if is_live {
-        "Stop Stream (F9)"
+        "End Stream (F9)"
     } else {
         "Go Live (F9)"
     });
@@ -1610,37 +1998,69 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, w!("Show StreamFry"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        ID_TRAY_TOGGLE_LIVE,
-        PCWSTR(live_txt.as_ptr()),
-    );
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        ID_TRAY_TOGGLE_MIC,
-        PCWSTR(mic_txt.as_ptr()),
-    );
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE_LIVE, PCWSTR(live_txt.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE_MIC, PCWSTR(mic_txt.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, w!("Quit StreamFry"));
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
-    let _ = TrackPopupMenu(
-        menu,
-        TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        None,
-    );
+    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
     let _ = DestroyMenu(menu);
 }
 
-// --- Win32 Helper Builders ---
+// --- Low-level GDI drawing helpers ---
+
+unsafe fn fill_solid(hdc: HDC, rc: RECT, col: COLORREF) {
+    let br = CreateSolidBrush(col);
+    FillRect(hdc, &rc, br);
+    let _ = DeleteObject(HGDIOBJ(br.0));
+}
+
+unsafe fn draw_hline(hdc: HDC, x0: i32, x1: i32, y: i32, col: COLORREF) {
+    fill_solid(hdc, RECT { left: x0, top: y, right: x1, bottom: y + 1 }, col);
+}
+
+unsafe fn draw_round_rect(hdc: HDC, rc: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+    let br = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let ob = SelectObject(hdc, HGDIOBJ(br.0));
+    let op = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
+    let _ = SelectObject(hdc, ob);
+    let _ = SelectObject(hdc, op);
+    let _ = DeleteObject(HGDIOBJ(br.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_circle(hdc: HDC, cx: i32, cy: i32, r: i32, fill: COLORREF, border: COLORREF) {
+    let br = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let ob = SelectObject(hdc, HGDIOBJ(br.0));
+    let op = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+    let _ = SelectObject(hdc, ob);
+    let _ = SelectObject(hdc, op);
+    let _ = DeleteObject(HGDIOBJ(br.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_text(
+    hdc: HDC,
+    text: &str,
+    mut rc: RECT,
+    font: HFONT,
+    col: COLORREF,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let old = SelectObject(hdc, HGDIOBJ(font.0));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, col);
+    let mut wide = to_wide(text);
+    DrawTextW(hdc, &mut wide, &mut rc, flags);
+    let _ = SelectObject(hdc, old);
+}
 
 unsafe fn make_font(height: i32, weight: i32) -> HFONT {
     CreateFontW(
@@ -1661,202 +2081,6 @@ unsafe fn make_font(height: i32, weight: i32) -> HFONT {
     )
 }
 
-unsafe fn make_label(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    font: HFONT,
-    id: i32,
-) -> HWND {
-    let wide = to_wide(text);
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("STATIC"),
-        PCWSTR(wide.as_ptr()),
-        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-        x,
-        y,
-        w,
-        h,
-        parent,
-        HMENU(id as isize as *mut _),
-        None,
-        None,
-    )
-    .unwrap_or_default();
-    let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-    hwnd
-}
-
-unsafe fn make_edit(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: i32,
-    font: HFONT,
-    password: bool,
-) -> HWND {
-    let wide = to_wide(text);
-    let mut st =
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-    if password {
-        st |= WINDOW_STYLE(ES_PASSWORD as u32);
-    }
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("EDIT"),
-        PCWSTR(wide.as_ptr()),
-        st,
-        x,
-        y,
-        w,
-        h,
-        parent,
-        HMENU(id as isize as *mut _),
-        None,
-        None,
-    )
-    .unwrap_or_default();
-    let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-    if password {
-        let _ = SendMessageW(hwnd, EM_SETPASSWORDCHAR, WPARAM('•' as usize), LPARAM(0));
-    }
-    hwnd
-}
-
-unsafe fn make_combo(
-    parent: HWND,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: i32,
-    font: HFONT,
-) -> HWND {
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("COMBOBOX"),
-        None,
-        WS_CHILD
-            | WS_VISIBLE
-            | WS_TABSTOP
-            | WS_VSCROLL
-            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-        x,
-        y,
-        w,
-        h,
-        parent,
-        HMENU(id as isize as *mut _),
-        None,
-        None,
-    )
-    .unwrap_or_default();
-    let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-    hwnd
-}
-
-unsafe fn make_checkbox(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: i32,
-    font: HFONT,
-    checked: bool,
-) -> HWND {
-    let wide = to_wide(text);
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        PCWSTR(wide.as_ptr()),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-        x,
-        y,
-        w,
-        h,
-        parent,
-        HMENU(id as isize as *mut _),
-        None,
-        None,
-    )
-    .unwrap_or_default();
-    let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-    set_checked(hwnd, checked);
-    hwnd
-}
-
-unsafe fn make_owner_btn(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: i32,
-    font: HFONT,
-) -> HWND {
-    let wide = to_wide(text);
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        PCWSTR(wide.as_ptr()),
-        WS_CHILD
-            | WS_VISIBLE
-            | WS_TABSTOP
-            | WINDOW_STYLE((BS_PUSHBUTTON | BS_OWNERDRAW) as u32),
-        x,
-        y,
-        w,
-        h,
-        parent,
-        HMENU(id as isize as *mut _),
-        None,
-        None,
-    )
-    .unwrap_or_default();
-    let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-    hwnd
-}
-
-unsafe fn make_trackbar(
-    parent: HWND,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: i32,
-    pos: u32,
-) -> HWND {
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("msctls_trackbar32"),
-        None,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS),
-        x,
-        y,
-        w,
-        h,
-        parent,
-        HMENU(id as isize as *mut _),
-        None,
-        None,
-    )
-    .unwrap_or_default();
-    let range = (200isize << 16) | 0;
-    let _ = SendMessageW(hwnd, TBM_SETRANGE, WPARAM(1), LPARAM(range));
-    let _ = SendMessageW(hwnd, TBM_SETPOS, WPARAM(1), LPARAM(pos.min(200) as isize));
-    hwnd
-}
-
 unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
     let size = 16usize;
     let mut pixels = vec![0u32; size * size];
@@ -1868,7 +2092,7 @@ unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
             let dy = y as f32 - cy;
             let dist = (dx * dx + dy * dy).sqrt();
             if dist <= 6.2 {
-                let (pr, pg, pb) = if dist > 5.0 { (20, 24, 32) } else { (r, g, b) };
+                let (pr, pg, pb) = if dist > 5.0 { (9, 22, 29) } else { (r, g, b) };
                 pixels[y * size + x] =
                     (0xFFu32 << 24) | ((pr as u32) << 16) | ((pg as u32) << 8) | (pb as u32);
             }
@@ -1900,72 +2124,6 @@ unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
     let _ = DeleteObject(HGDIOBJ(color_bmp.0));
     let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
     icon
-}
-
-fn combo_add(hwnd: HWND, text: &str) {
-    let wide = to_wide(text);
-    unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            CB_ADDSTRING,
-            WPARAM(0),
-            LPARAM(wide.as_ptr() as isize),
-        );
-    }
-}
-
-fn combo_set_sel(hwnd: HWND, idx: usize) {
-    unsafe {
-        let _ = SendMessageW(hwnd, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
-    }
-}
-
-fn combo_get_sel(hwnd: HWND) -> usize {
-    unsafe {
-        let res = SendMessageW(hwnd, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-        if res < 0 { 0 } else { res as usize }
-    }
-}
-
-fn is_checked(hwnd: HWND) -> bool {
-    unsafe { SendMessageW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1 }
-}
-
-fn set_checked(hwnd: HWND, checked: bool) {
-    unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            BM_SETCHECK,
-            WPARAM(if checked { 1 } else { 0 }),
-            LPARAM(0),
-        );
-    }
-}
-
-fn trackbar_pos(hwnd: HWND) -> u32 {
-    unsafe {
-        let v = SendMessageW(hwnd, TBM_GETPOS, WPARAM(0), LPARAM(0)).0;
-        v.clamp(0, 200) as u32
-    }
-}
-
-fn set_window_text(hwnd: HWND, text: &str) {
-    let wide = to_wide(text);
-    unsafe {
-        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
-    }
-}
-
-fn get_window_text(hwnd: HWND) -> String {
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let copied = GetWindowTextW(hwnd, &mut buf);
-        String::from_utf16_lossy(&buf[..copied as usize])
-    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {

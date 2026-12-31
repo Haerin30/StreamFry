@@ -130,8 +130,8 @@ impl AspectMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            AspectMode::CenterCrop16x9 => "16:9 Center Crop (No Stretch)",
-            AspectMode::FullScreenScale => "Full Screen Fit (Entire Monitor)",
+            AspectMode::CenterCrop16x9 => "16:9 Center Crop",
+            AspectMode::FullScreenScale => "Full Screen Fit",
         }
     }
 
@@ -167,11 +167,11 @@ impl EncoderKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            EncoderKind::Auto => "Auto (Best Hardware GPU)",
-            EncoderKind::IntelQsv => "Intel QuickSync QSV (Zero-Copy)",
-            EncoderKind::NvidiaNvenc => "NVIDIA NVENC (Zero-Copy)",
-            EncoderKind::AmdAmf => "AMD AMF (Zero-Copy)",
-            EncoderKind::CpuX264 => "CPU x264 Ultrafast (Fallback)",
+            EncoderKind::Auto => "Auto (GPU)",
+            EncoderKind::IntelQsv => "Intel QSV",
+            EncoderKind::NvidiaNvenc => "NVIDIA NVENC",
+            EncoderKind::AmdAmf => "AMD AMF",
+            EncoderKind::CpuX264 => "CPU x264",
         }
     }
 
@@ -184,7 +184,159 @@ impl EncoderKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureMode {
+    Display,
+    Window,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScenePreset {
+    GameplayMaxFps,
+    GameplayWebcam,
+    FullStudio,
+    WindowFocus,
+}
+
+impl ScenePreset {
+    pub const ALL: [ScenePreset; 4] = [
+        ScenePreset::GameplayMaxFps,
+        ScenePreset::GameplayWebcam,
+        ScenePreset::FullStudio,
+        ScenePreset::WindowFocus,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScenePreset::GameplayMaxFps => "Gameplay (Max FPS)",
+            ScenePreset::GameplayWebcam => "Gameplay + Webcam",
+            ScenePreset::FullStudio => "Full Studio Overlay",
+            ScenePreset::WindowFocus => "Window Focus",
+        }
+    }
+}
+
+impl CaptureMode {
+    pub const ALL: [CaptureMode; 2] = [CaptureMode::Display, CaptureMode::Window];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureMode::Display => "Display / Monitor (Zero-Copy GPU)",
+            CaptureMode::Window => "Specific Window Capture",
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(CaptureMode::Display)
+    }
+
+    pub fn to_index(self) -> usize {
+        Self::ALL.iter().position(|&c| c == self).unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverlayCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    FullFrame,
+}
+
+impl OverlayCorner {
+    pub const PIP_CORNERS: [OverlayCorner; 4] = [
+        OverlayCorner::BottomRight,
+        OverlayCorner::BottomLeft,
+        OverlayCorner::TopRight,
+        OverlayCorner::TopLeft,
+    ];
+
+    pub const IMAGE_MODES: [OverlayCorner; 5] = [
+        OverlayCorner::TopLeft,
+        OverlayCorner::TopRight,
+        OverlayCorner::BottomLeft,
+        OverlayCorner::BottomRight,
+        OverlayCorner::FullFrame,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OverlayCorner::TopLeft => "Top-Left",
+            OverlayCorner::TopRight => "Top-Right",
+            OverlayCorner::BottomLeft => "Bottom-Left",
+            OverlayCorner::BottomRight => "Bottom-Right",
+            OverlayCorner::FullFrame => "Full-Frame Border",
+        }
+    }
+
+    pub fn from_pip_index(idx: usize) -> Self {
+        Self::PIP_CORNERS
+            .get(idx)
+            .copied()
+            .unwrap_or(OverlayCorner::BottomRight)
+    }
+
+    pub fn to_pip_index(self) -> usize {
+        Self::PIP_CORNERS
+            .iter()
+            .position(|&c| c == self)
+            .unwrap_or(0)
+    }
+
+    pub fn from_image_index(idx: usize) -> Self {
+        Self::IMAGE_MODES
+            .get(idx)
+            .copied()
+            .unwrap_or(OverlayCorner::TopLeft)
+    }
+
+    pub fn to_image_index(self) -> usize {
+        Self::IMAGE_MODES
+            .iter()
+            .position(|&c| c == self)
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverlaySize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl OverlaySize {
+    pub const ALL: [OverlaySize; 3] = [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OverlaySize::Small => "Small",
+            OverlaySize::Medium => "Medium",
+            OverlaySize::Large => "Large",
+        }
+    }
+
+    /// Fraction of canvas width for the overlay/webcam.
+    pub fn width_fraction(self) -> f32 {
+        match self {
+            OverlaySize::Small => 0.18,
+            OverlaySize::Medium => 0.25,
+            OverlaySize::Large => 0.33,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(OverlaySize::Medium)
+    }
+
+    pub fn to_index(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(1)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub platform: Platform,
     pub ingest_urls: HashMap<String, String>,
@@ -193,12 +345,28 @@ pub struct AppConfig {
     pub quality: QualityPreset,
     pub aspect_mode: AspectMode,
     pub encoder: EncoderKind,
+    pub active_scene: ScenePreset,
+    // Sources
+    pub capture_mode: CaptureMode,
+    pub display_index: u32,
+    pub window_title: Option<String>,
+    pub webcam_enabled: bool,
+    pub webcam_name: Option<String>,
+    pub webcam_corner: OverlayCorner,
+    pub webcam_size: OverlaySize,
+    pub image_overlay_enabled: bool,
+    pub image_overlay_path: Option<String>,
+    pub image_overlay_corner: OverlayCorner,
+    pub image_overlay_size: OverlaySize,
+    pub preview_enabled: bool,
+    // Audio
     pub game_audio_enabled: bool,
     pub game_volume_pct: u32,
     pub mic_enabled: bool,
     pub mic_volume_pct: u32,
     pub mic_noise_gate: bool,
     pub mic_device_id: Option<String>,
+    // Options
     pub minimize_to_tray: bool,
     pub beep_on_hotkey: bool,
     pub draw_mouse: bool,
@@ -218,6 +386,19 @@ impl Default for AppConfig {
             quality: QualityPreset::P720_60,
             aspect_mode: AspectMode::CenterCrop16x9,
             encoder: EncoderKind::Auto,
+            active_scene: ScenePreset::GameplayMaxFps,
+            capture_mode: CaptureMode::Display,
+            display_index: 0,
+            window_title: None,
+            webcam_enabled: false,
+            webcam_name: None,
+            webcam_corner: OverlayCorner::BottomRight,
+            webcam_size: OverlaySize::Medium,
+            image_overlay_enabled: false,
+            image_overlay_path: None,
+            image_overlay_corner: OverlayCorner::TopLeft,
+            image_overlay_size: OverlaySize::Small,
+            preview_enabled: true,
             game_audio_enabled: true,
             game_volume_pct: 100,
             mic_enabled: true,
@@ -403,4 +584,3 @@ mod tests {
         assert!(build_publish_url("rtmps://live.twitch.tv/app", "bad key").is_err());
     }
 }
-

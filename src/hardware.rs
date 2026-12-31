@@ -2,35 +2,63 @@ use crate::config::EncoderKind;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_DESC1};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN,
+    WS_EX_TOOLWINDOW,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
+pub struct DisplayInfo {
+    pub index: u32,
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct HardwareInfo {
     pub gpu_name: String,
-    pub screen_width: u32,
-    pub screen_height: u32,
     pub ffmpeg_path: Option<PathBuf>,
     pub recommended_encoder: EncoderKind,
+    pub displays: Vec<DisplayInfo>,
+    pub webcams: Vec<String>,
 }
 
 impl HardwareInfo {
     pub fn detect() -> Self {
-        let (gpu_name, gpu_vendor_id) = detect_primary_gpu();
-        let (screen_width, screen_height) = detect_screen_resolution();
+        let (gpu_name, gpu_vendor_id, displays) = detect_gpu_and_displays();
         let ffmpeg_path = find_ffmpeg();
 
         let (has_qsv, has_nvenc, has_amf) = if let Some(ref ff) = ffmpeg_path {
             probe_ffmpeg_encoders(ff)
         } else {
             (false, false, false)
+        };
+
+        let webcams = if let Some(ref ff) = ffmpeg_path {
+            list_dshow_webcams(ff)
+        } else {
+            Vec::new()
         };
 
         let recommended_encoder = match gpu_vendor_id {
@@ -52,10 +80,10 @@ impl HardwareInfo {
 
         Self {
             gpu_name,
-            screen_width,
-            screen_height,
             ffmpeg_path,
             recommended_encoder,
+            displays,
+            webcams,
         }
     }
 
@@ -66,17 +94,22 @@ impl HardwareInfo {
         }
     }
 
-    pub fn summary_line(&self) -> String {
-        let enc = match self.recommended_encoder {
-            EncoderKind::IntelQsv => "Intel QSV (Zero-Copy)",
-            EncoderKind::NvidiaNvenc => "NVIDIA NVENC (Zero-Copy)",
-            EncoderKind::AmdAmf => "AMD AMF (Zero-Copy)",
-            EncoderKind::CpuX264 | EncoderKind::Auto => "CPU x264",
-        };
-        format!(
-            "{}  |  {}x{}  |  {}",
-            self.gpu_name, self.screen_width, self.screen_height, enc
-        )
+    pub fn display_by_index(&self, idx: u32) -> DisplayInfo {
+        self.displays
+            .get(idx as usize)
+            .cloned()
+            .or_else(|| self.displays.first().cloned())
+            .unwrap_or_else(|| {
+                let (w, h) = detect_screen_resolution();
+                DisplayInfo {
+                    index: 0,
+                    name: format!("Display 1 ({w}x{h})"),
+                    left: 0,
+                    top: 0,
+                    width: w,
+                    height: h,
+                }
+            })
     }
 }
 
@@ -88,12 +121,27 @@ pub fn detect_screen_resolution() -> (u32, u32) {
     }
 }
 
-fn detect_primary_gpu() -> (String, u32) {
+fn detect_gpu_and_displays() -> (String, u32, Vec<DisplayInfo>) {
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return ("Unknown GPU".to_string(), 0);
+            let (w, h) = detect_screen_resolution();
+            return (
+                "Unknown GPU".to_string(),
+                0,
+                vec![DisplayInfo {
+                    index: 0,
+                    name: format!("Display 1 ({w}x{h})"),
+                    left: 0,
+                    top: 0,
+                    width: w,
+                    height: h,
+                }],
+            );
         };
-        let mut fallback: Option<(String, u32)> = None;
+
+        let mut best_gpu: Option<(String, u32)> = None;
+        let mut fallback_gpu: Option<(String, u32)> = None;
+
         for idx in 0..8 {
             let Ok(adapter) = factory.EnumAdapters1(idx) else {
                 break;
@@ -110,16 +158,172 @@ fn detect_primary_gpu() -> (String, u32) {
                 .trim()
                 .to_string();
             let vendor = desc.VendorId;
-            // Prefer non-software hardware adapter (skip Microsoft Basic Render Driver 0x1414)
-            if vendor != 0x1414 && !name.is_empty() {
-                return (name, vendor);
+
+            if vendor != 0x1414 && !name.is_empty() && best_gpu.is_none() {
+                best_gpu = Some((name.clone(), vendor));
             }
-            if fallback.is_none() && !name.is_empty() {
-                fallback = Some((name, vendor));
+            if fallback_gpu.is_none() && !name.is_empty() {
+                fallback_gpu = Some((name, vendor));
             }
         }
-        fallback.unwrap_or_else(|| ("Unknown GPU".to_string(), 0))
+
+        let displays = detect_monitors();
+
+        let (gpu_name, vendor) = best_gpu
+            .or(fallback_gpu)
+            .unwrap_or_else(|| ("Unknown GPU".to_string(), 0));
+        (gpu_name, vendor, displays)
     }
+}
+
+fn detect_monitors() -> Vec<DisplayInfo> {
+    struct MonCtx {
+        raw: Vec<(bool, RECT)>,
+    }
+
+    unsafe extern "system" fn mon_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut MonCtx);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let is_primary = (info.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
+            ctx.raw.push((is_primary, info.rcMonitor));
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = MonCtx { raw: Vec::new() };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(mon_cb),
+            LPARAM(&mut ctx as *mut MonCtx as isize),
+        );
+    }
+
+    // Place primary display first so Display 1 matches ddagrab output_idx=0
+    ctx.raw.sort_by_key(|(primary, _)| !*primary);
+
+    let mut out = Vec::new();
+    for (idx, (_, r)) in ctx.raw.into_iter().enumerate() {
+        let w = (r.right - r.left).max(640) as u32;
+        let h = (r.bottom - r.top).max(480) as u32;
+        out.push(DisplayInfo {
+            index: idx as u32,
+            name: format!("Display {} ({}x{})", idx + 1, w, h),
+            left: r.left,
+            top: r.top,
+            width: w,
+            height: h,
+        });
+    }
+
+    if out.is_empty() {
+        let (w, h) = detect_screen_resolution();
+        out.push(DisplayInfo {
+            index: 0,
+            name: format!("Display 1 ({w}x{h})"),
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+        });
+    }
+    out
+}
+
+pub fn list_capturable_windows(exclude_hwnd: HWND) -> Vec<WindowInfo> {
+    struct Ctx {
+        exclude: isize,
+        out: Vec<WindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if hwnd.0 as isize == ctx.exclude {
+            return BOOL(1);
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err()
+            || (rc.right - rc.left) < 120
+            || (rc.bottom - rc.top) < 80
+        {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..copied as usize])
+            .trim()
+            .to_string();
+        if title.is_empty()
+            || title == "Program Manager"
+            || title == "Windows Input Experience"
+            || title.starts_with("StreamFry")
+        {
+            return BOOL(1);
+        }
+        ctx.out.push(WindowInfo {
+            hwnd: hwnd.0 as isize,
+            title,
+        });
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        exclude: exclude_hwnd.0 as isize,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    ctx.out
+}
+
+pub fn list_dshow_webcams(ffmpeg: &PathBuf) -> Vec<String> {
+    let output = Command::new(ffmpeg)
+        .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    // FFmpeg prints DirectShow device list to stderr
+    let text = String::from_utf8_lossy(&out.stderr);
+    let mut cams = Vec::new();
+    for line in text.lines() {
+        if line.contains("(video)") {
+            if let Some(first_q) = line.find('"') {
+                let rest = &line[first_q + 1..];
+                if let Some(end_q) = rest.find('"') {
+                    let name = rest[..end_q].trim();
+                    if !name.is_empty() && !cams.iter().any(|c| c == name) {
+                        cams.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    cams
 }
 
 fn find_ffmpeg() -> Option<PathBuf> {
